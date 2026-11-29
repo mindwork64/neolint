@@ -99,9 +99,11 @@ class DocumentationTests(unittest.TestCase):
         readme = (ROOT / "README.md").read_text()
         self.assertIn(f"neolint-v{version}-x86_64-unknown-linux-gnu.tar.gz", getting_started)
         self.assertIn(f"neolint-v{version}-x86_64-pc-windows-msvc.zip", getting_started)
-        self.assertIn(f"Next release target", readme)
-        self.assertIn(f"`{version}` (CLI + LSP + VSIX; not published yet)", readme)
-        self.assertIn("Latest published release", readme)
+        self.assertIn(f"Latest published release", readme)
+        self.assertIn(f"`{version}` (CLI + LSP + VSIX)", readme)
+        self.assertIn(f"**NeoLint {version}**", getting_started)
+        self.assertNotIn("not published yet", readme.lower())
+        self.assertNotIn("planned v1.3.0 distribution", getting_started.lower())
 
     def test_lsp_initialize_result_uses_protocol_shape(self):
         source = (ROOT / "src/lsp.rs").read_text()

@@ -5,7 +5,7 @@ checksums are published on the [GitHub Releases page](https://github.com/mindwor
 
 ## [Unreleased]
 
-## [1.3.0] - 2026-11-28
+## [1.3.0] - 2026-11-29
 
 ### Added
 

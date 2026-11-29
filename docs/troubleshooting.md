@@ -14,7 +14,10 @@ neolint --version
 
 ## Wrong platform archive
 
-Use Linux x86_64 on 64-bit glibc Linux and Windows x86_64 on 64-bit Windows. macOS, ARM, 32-bit targets, and other platforms are not part of the initial binary release.
+The current stable release provides Linux x86_64 (glibc) and Windows x86_64
+(MSVC) packages. macOS, ARM, 32-bit targets, and other platforms are not part
+of the current release matrix. Each platform archive contains both the CLI
+and language-server executables.
 
 ## Windows extraction or execution issues
 

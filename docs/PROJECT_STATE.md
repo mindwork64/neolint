@@ -5,21 +5,22 @@ tests and user-facing documentation; update this file at meaningful boundaries.
 
 ## Current release line
 
-- **v1.3.0 release preparation** builds on the v1.2.0 AST-first engine and
-  adds the multi-script project model, the LSP server, and the VS Code package.
-  The release tag and GitHub Release are intentionally created only after the
-  release-preparation PR is merged and approved.
+- **NeoLint v1.3.0 is published** (2026-11-29):
+  [GitHub Release](https://github.com/mindwork64/neolint/releases/tag/v1.3.0).
+  The `v1.3.0` tag points to `39aba1088475a2bddb669cf32474e1e9c0759c61`
+  (`Prepare v1.3.0 CLI, LSP and VS Code release`, 2026-11-28).
+- The release provides CLI and `neolint-lsp` binaries for Linux x86_64 and
+  Windows x86_64, plus the `neolint-vscode-0.2.0.vsix` extension package.
+  The six release assets include a SHA-256 sidecar for each distributable.
 - `ast` is the default CLI and `LintConfig::default()` engine.
-- `legacy` remains available through `--engine legacy` or `engine = legacy`.
-  It is not deprecated or removed.
-- `compare` remains opt-in and is intended for maintainers; it displays Legacy
-  diagnostics and reports the semantic comparison on stderr.
-- The planned v1.3.0 binary targets are Linux x86_64 and Windows x86_64.
-  Each platform archive contains both `neolint` and `neolint-lsp`.
-- The VS Code extension is packaged as a VSIX and attached to the GitHub
-  Release. Marketplace publication is not configured.
-- Normal CLI and LSP analysis is local and offline-by-default; the language
+- `legacy` remains available through `--engine legacy` or `engine = legacy`;
+  it is not deprecated or removed. `compare` remains opt-in and is intended
+  for maintainers.
+- Normal CLI and LSP analysis is local and offline-by-default. The language
   server is an adapter over the same Rust analysis API, not a second analyzer.
+- The VS Code extension provides live diagnostics, hover, definition,
+  completion and the safe `SEM041` quick fix. Marketplace publication is not
+  configured; distribution is through the release VSIX.
 
 ## Completed implementation
 
@@ -93,12 +94,18 @@ share the same prepared source and source map.
   [`preprocessor-ast.md`](architecture/preprocessor-ast.md).
 - Benchmark methodology and limitations are recorded in
   [`ast-stabilization.md`](architecture/ast-stabilization.md).
-- The v1.2.0 line recorded its full Debug, Release and Rust 1.75.0 test
-  matrix, Clippy, Rustdoc, Python catalogue/documentation checks and Astro
-  production build. The v1.3.0 release-preparation PR adds explicit LSP
-  initialize/shutdown smoke tests, VSIX content validation, and tagged
-  Linux/Windows archive plus checksum validation. Use the PR's CI results as
-  the authoritative verification for this release candidate.
+- The v1.3.0 tag workflow run
+  [46217656078](https://github.com/mindwork64/neolint/actions/runs/46217656078)
+  completed successfully: Linux and Windows package builds, VSIX packaging,
+  checksum/archive validation and release smoke checks passed. Its automated
+  publish job was skipped (`publish=false`); the public GitHub Release was
+  published separately after asset verification.
+- The published Windows archive was also verified on the target Windows
+  machine: checksum, CLI smoke test, LSP JSON-RPC lifecycle and archive
+  validation passed. A later self-hosted verification build in run
+  [46218115733](https://github.com/mindwork64/neolint/actions/runs/46218115733)
+  passed all build and smoke-test steps; it is a separate rebuild, not a
+  replacement for the published release archive.
 - Real-script save-and-lint experiment used a 1,234-line Firestorm script:
   median save+lint 9.328 ms Legacy, 9.916 ms AST and 10.944 ms Compare on a
   Ryzen 5 2600X. This is a fresh-process CLI measurement, not an incremental
@@ -138,9 +145,13 @@ and diagnostic order follows the manifest. See [project-model.md](project-model.
 
 - `main` is the stable release branch; changes enter it through dedicated
   branches and pull requests.
-- v1.3.0 is the release-preparation target. Do not create the tag or GitHub
-  Release until the preparation PR is merged and the release is explicitly
-  authorized. The operational sequence is documented in [releasing.md](releasing.md).
+- v1.3.0 is the current published stable release. Future releases must use
+  a dedicated preparation PR, validated version tag and explicit publication
+  step as documented in [releasing.md](releasing.md).
+- PR #149 (`fix/windows-runner-git-bash-path`) remains open against `main`.
+  Codex reviewed its current head (`cc32757`) without findings, and the
+  self-hosted Windows workflow passed. It changes release-build automation
+  only; it is not part of the v1.3.0 tagged source or published package.
 - Legacy retirement is not part of v1.3.0 and requires a separate decision.
 - Known evidence limits: benchmark timings are single-host/Linux measurements;
   sub-10 ms rows include process-startup and scheduler noise; peak RSS was

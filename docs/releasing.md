@@ -4,6 +4,15 @@ Release publication is deliberately separated from ordinary CI. Pushing a
 version tag builds and validates release assets but does not publish a GitHub
 Release automatically.
 
+## Current published baseline
+
+NeoLint **v1.3.0** was published on 2026-11-29:
+[GitHub Release](https://github.com/mindwork64/neolint/releases/tag/v1.3.0).
+Its tag points to commit `39aba1088475a2bddb669cf32474e1e9c0759c61`.
+The six public assets are the Linux and Windows CLI/LSP archives, the VS Code
+VSIX, and one SHA-256 sidecar per package. The instructions below describe the
+repeatable process for a future release; do not move or overwrite `v1.3.0`.
+
 ## Prepare a version
 
 1. Start from an up-to-date `main` branch and prepare the release through a
