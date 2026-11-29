@@ -5,9 +5,10 @@ interface and an optional VS Code language server. It does not replace the
 official Second Life compiler; a clean lint result does not guarantee compiler
 or simulator acceptance.
 
-This guide describes the planned v1.3.0 distribution. Its release assets are
-not available until the release-preparation PR is merged and the v1.3.0 tag is
-published. The currently published v1.2.0 package contains the CLI only.
+This guide describes the current stable **NeoLint 1.3.0** distribution.
+The [v1.3.0 GitHub release](https://github.com/mindwork64/neolint/releases/tag/v1.3.0)
+is published and includes the CLI and language server binaries for Linux and
+Windows, plus the VS Code extension VSIX.
 
 ## Supported binary targets
 

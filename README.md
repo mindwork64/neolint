@@ -40,8 +40,7 @@
 | **Analysis engine** | AST by default · Legacy compatibility mode |
 | **Execution** | Local CLI and VS Code LSP · deterministic · offline during normal lint runs |
 | **Release binaries** | Linux x86_64 · Windows x86_64 |
-| **Latest published release** | `1.2.0` (CLI only) · [GitHub Releases](https://github.com/mindwork64/neolint/releases) |
-| **Next release target** | `1.3.0` (CLI + LSP + VSIX; not published yet) |
+| **Latest published release** | `1.3.0` (CLI + LSP + VSIX) · [GitHub Releases](https://github.com/mindwork64/neolint/releases) |
 
 Neolint is a linter, **not an LSL compiler**. A clean report means only that the checks implemented by neolint found no issue; it does not guarantee acceptance or correct behavior in Second Life or another simulator. The official compiler and target runtime remain authoritative.
 
@@ -49,7 +48,7 @@ Neolint is a linter, **not an LSL compiler**. A clean report means only that the
 
 ### 1. Download
 
-When v1.3.0 is published, choose the archive for your platform from the **[v1.3.0 release page](https://github.com/mindwork64/neolint/releases/tag/v1.3.0)**. Until then, only the CLI-only v1.2.0 release is available:
+Download the current stable **[NeoLint 1.3.0 release](https://github.com/mindwork64/neolint/releases/tag/v1.3.0)**. The release includes the CLI and language server for both supported platforms, plus the VS Code extension:
 
 | Platform | Archive |
 |:--|:--|
@@ -106,10 +105,11 @@ Neolint organizes findings into four diagnostic families:
 | Preprocessor | <code>PRE</code> | Invalid directives, macro expansion, includes, conditional blocks, and resource limits |
 | Semantic and lint | <code>SEM</code> | Type mismatches, declarations, calls, event signatures, state changes, and selected code-quality issues |
 
-The AST engine is the default in v1.1.0. The previous Legacy engine remains available for compatibility; <code>compare</code> mode is provided for maintainers investigating differences between the two.
+The AST engine has been the default since v1.1.0. The previous Legacy engine remains available for compatibility; <code>compare</code> mode is provided for maintainers investigating differences between the two.
 
 **Also included:**
-- A VS Code LSP adapter that reuses the configured Rust analysis API. The initial integration targets local `.lsl` files opened by VS Code, including Firestorm external-editor sessions.
+- A VS Code LSP adapter that reuses the configured Rust analysis API. It provides live diagnostics, hover, definition, completion and a safe `SEM041` quick fix for local `.lsl` files, including Firestorm external-editor sessions.
+- A manifest-driven multi-script project mode. Every listed script remains an independent compilation unit with project defaults and optional per-script configuration overlays.
 - Standard LSL preprocessing and an opt-in Firestorm preprocessor profile, independent from target runtime profiles (`second-life-mono`, `second-life-lso`, `second-life-luau`, `opensim-xengine`, `opensim-yengine`). OpenSim profiles include version-pinned LSL/OSSL function overloads, event handlers and constants, plus an explicit OSSL allowlist.
 - Include directories, macro expansion, source locations, and related diagnostic locations.
 - AST-only checks for unused variables and parameters, unreachable functions, global initializers, Firestorm switches, Mono state changes, return/control flow, empty states, nested lists and list comparisons, suspicious `if` assignments, detection-context misuse, state reachability, statically provable math-domain hazards, and invalid operator operands (`SEM024`–`SEM046`), OpenSim API checks (`SEM047`, `SEM049`, `SEM050`) and explicit OSSL allowlist checks (`SEM048`).
