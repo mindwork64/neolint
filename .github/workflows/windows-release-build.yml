@@ -15,15 +15,40 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v7
 
+      - name: Expose Git Bash to composite actions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $git = (Get-Command git.exe -ErrorAction Stop).Source
+          $gitRoot = Split-Path -Parent (Split-Path -Parent $git)
+          $bash = Join-Path (Join-Path $gitRoot "bin") "bash.exe"
+          if (-not (Test-Path -LiteralPath $bash)) {
+            throw "Git Bash is required by the Rust toolchain action but was not found at $bash"
+          }
+          $bashDirectory = Split-Path -Parent $bash
+          Add-Content -Path $env:GITHUB_PATH -Value $bashDirectory
+          Write-Host "Git Bash added to PATH: $bash"
+
       - name: Install stable Rust and MSVC target
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.x"
+      - name: Use preinstalled Python
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $python = (& py -3 -c "import sys; print(sys.executable)").Trim()
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $python)) {
+            throw "A working Python 3 installation accessible through the py launcher is required"
+          }
+          $pythonDirectory = Split-Path -Parent $python
+          Add-Content -Path $env:GITHUB_PATH -Value $pythonDirectory
+          $scriptsDirectory = Join-Path $pythonDirectory "Scripts"
+          if (Test-Path -LiteralPath $scriptsDirectory) {
+            Add-Content -Path $env:GITHUB_PATH -Value $scriptsDirectory
+          }
+          Write-Host "Using preinstalled Python: $python"
 
       - name: Configure MSVC build environment
         uses: ilammy/msvc-dev-cmd@v1
