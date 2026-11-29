@@ -34,10 +34,21 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.x"
+      - name: Use preinstalled Python
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $python = (& py -3 -c "import sys; print(sys.executable)").Trim()
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $python)) {
+            throw "A working Python 3 installation accessible through the py launcher is required"
+          }
+          $pythonDirectory = Split-Path -Parent $python
+          Add-Content -Path $env:GITHUB_PATH -Value $pythonDirectory
+          $scriptsDirectory = Join-Path $pythonDirectory "Scripts"
+          if (Test-Path -LiteralPath $scriptsDirectory) {
+            Add-Content -Path $env:GITHUB_PATH -Value $scriptsDirectory
+          }
+          Write-Host "Using preinstalled Python: $python"
 
       - name: Configure MSVC build environment
         uses: ilammy/msvc-dev-cmd@v1
