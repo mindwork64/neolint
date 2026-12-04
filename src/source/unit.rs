@@ -59,6 +59,7 @@ pub struct AnalysisUnit {
 /// The `Arc<Ast>` is the exact tree the semantic pass consumed; the fragments
 /// are clean top-level items that a later LSP analysis may reuse when their
 /// prepared text and parser options are unchanged.
+#[allow(dead_code)] // Consumed by the optional LSP analyzer and tests.
 pub(crate) struct AstAnalysisProduct {
     pub(crate) ast: Arc<Ast>,
     pub(crate) source: Option<Arc<ReuseSource>>,
@@ -66,6 +67,7 @@ pub(crate) struct AstAnalysisProduct {
 }
 
 /// Result of one cancellable configured analysis.
+#[allow(dead_code)] // Consumed by the optional LSP analyzer and tests.
 pub(crate) struct CancellableAnalysisOutput {
     pub(crate) analysis: UnitEngineAnalysis,
     pub(crate) ast: Option<AstAnalysisProduct>,
@@ -537,13 +539,25 @@ impl AnalysisUnit {
         let shared_text = Arc::clone(prepared.shared_text());
         let mut comparison = None;
         let mut ast_product = None;
-        let display: Vec<Diagnostic> = match engine {
+        let display: Vec<PreparedDiagnostic> = match engine {
             AnalysisEngine::Legacy => {
                 let legacy_syntax = LegacySyntax::parse(&tokens);
                 let legacy_semantic = analyze_legacy_semantics(&tokens, &legacy_syntax);
-                let mut display = lexical;
-                display.extend(legacy_syntax.into_diagnostics());
-                display.extend(legacy_semantic);
+                let mut display: Vec<PreparedDiagnostic> = lexical
+                    .into_iter()
+                    .map(PreparedDiagnostic::from_diagnostic)
+                    .collect();
+                display.extend(
+                    legacy_syntax
+                        .into_diagnostics()
+                        .into_iter()
+                        .map(PreparedDiagnostic::from_diagnostic),
+                );
+                display.extend(
+                    legacy_semantic
+                        .into_iter()
+                        .map(PreparedDiagnostic::from_diagnostic),
+                );
                 display
             }
             AnalysisEngine::Ast => {
@@ -582,8 +596,16 @@ impl AnalysisUnit {
                 if cancellation.is_some_and(|token| token.is_cancelled()) {
                     return Err(CancellableAnalysisError::Cancelled);
                 }
-                let mut display = lexical;
-                display.extend(ast_syntax.into_diagnostics());
+                let mut display: Vec<PreparedDiagnostic> = lexical
+                    .into_iter()
+                    .map(PreparedDiagnostic::from_diagnostic)
+                    .collect();
+                display.extend(
+                    ast_syntax
+                        .into_diagnostics()
+                        .into_iter()
+                        .map(PreparedDiagnostic::from_diagnostic),
+                );
                 display.extend(ast_semantic);
                 display
             }
@@ -625,13 +647,29 @@ impl AnalysisUnit {
                 if cancellation.is_some_and(|token| token.is_cancelled()) {
                     return Err(CancellableAnalysisError::Cancelled);
                 }
+                let ast_diagnostics: Vec<Diagnostic> = ast_semantic
+                    .into_iter()
+                    .map(PreparedDiagnostic::into_diagnostic)
+                    .collect();
                 comparison = Some(compare_semantic_diagnostics(
                     &legacy_semantic,
-                    &ast_semantic,
+                    &ast_diagnostics,
                 ));
-                let mut display = lexical;
-                display.extend(legacy_syntax.into_diagnostics());
-                display.extend(legacy_semantic);
+                let mut display: Vec<PreparedDiagnostic> = lexical
+                    .into_iter()
+                    .map(PreparedDiagnostic::from_diagnostic)
+                    .collect();
+                display.extend(
+                    legacy_syntax
+                        .into_diagnostics()
+                        .into_iter()
+                        .map(PreparedDiagnostic::from_diagnostic),
+                );
+                display.extend(
+                    legacy_semantic
+                        .into_iter()
+                        .map(PreparedDiagnostic::from_diagnostic),
+                );
                 display
             }
         };
@@ -647,14 +685,7 @@ impl AnalysisUnit {
                 return Err(CancellableAnalysisError::Cancelled);
             }
             rendered.push(RenderedDiagnostic::from_prepared_validated(
-                PreparedDiagnostic::new(
-                    diagnostic.code,
-                    diagnostic.severity,
-                    diagnostic.kind,
-                    diagnostic.message,
-                    diagnostic.span,
-                ),
-                prepared,
+                diagnostic, prepared,
             )?);
         }
         if cancellation.is_some_and(|token| token.is_cancelled()) {
@@ -852,5 +883,48 @@ mod engine_tests {
             assert_eq!(plain.related(), legacy.related());
         }
         assert!(legacy.comparison().is_none());
+    }
+}
+
+#[cfg(test)]
+mod autofix_tests {
+    use super::*;
+    use crate::fix::{apply_edits, FixSafety};
+    use crate::pipeline::AnalysisRun;
+
+    #[test]
+    fn sem041_diagnostic_carries_a_safe_resolved_fix() {
+        let source =
+            "integer value = 0;\ndefault { state_entry() { if (value = 1) { llSay(0); } } }\n";
+        let mut run = AnalysisRun::new().unwrap();
+        let index = run.add_prepared_text("root.lsl", source).unwrap();
+        let unit = run.unit(index).unwrap();
+        let analysis = unit
+            .analyze_with_config(&LintConfig::default(), &EngineAnalysisOptions::default())
+            .unwrap();
+        let diagnostic = analysis
+            .diagnostics()
+            .iter()
+            .find(|diagnostic| diagnostic.diagnostic().code == "SEM041")
+            .expect("SEM041 diagnostic");
+        let fix = diagnostic
+            .fixes()
+            .iter()
+            .find(|fix| fix.title == "Mark assignment as intentional")
+            .expect("SEM041 fix");
+        assert_eq!(fix.safety, FixSafety::Safe);
+        assert_eq!(fix.edits.len(), 2);
+        assert!(fix
+            .edits
+            .iter()
+            .all(|edit| edit.span.start == edit.span.end));
+        assert_eq!(fix.edits[0].source, unit.root().unwrap());
+        let edits: Vec<_> = fix
+            .edits
+            .iter()
+            .map(|edit| (edit.span, edit.replacement.as_str()))
+            .collect();
+        let updated = apply_edits(source, &edits).unwrap();
+        assert!(updated.contains("if ((value = 1))"), "{updated}");
     }
 }

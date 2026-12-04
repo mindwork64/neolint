@@ -115,6 +115,7 @@ pub(crate) struct ReuseSource {
     options: AstParseOptions,
     items: Vec<CachedItem>,
     buckets: HashMap<u64, Vec<usize>>,
+    #[allow(dead_code)] // Read by the optional LSP cache budgets and tests.
     estimated_bytes: usize,
 }
 
@@ -216,6 +217,7 @@ impl ReuseSource {
     }
 
     /// Retained clean top-level item count.
+    #[allow(dead_code)] // Read by the optional LSP cache budgets and tests.
     pub(crate) fn item_count(&self) -> usize {
         self.items.len()
     }
@@ -226,6 +228,7 @@ impl ReuseSource {
     /// identifier/literal strings), a per-token AST allowance, per-item match
     /// metadata and a fixed allowance. It excludes allocator fragmentation,
     /// `Vec`/`HashMap` slack and shared `Arc` headers, so it is an estimate.
+    #[allow(dead_code)] // Read by the optional LSP cache budgets and tests.
     pub(crate) fn estimated_bytes(&self) -> usize {
         self.estimated_bytes
     }

@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crate::ast::reuse::{AstParseOutput, AstReuseStats, ReuseSource};
 use crate::ast::{Ast, AstParseOptions};
+use crate::diagnostic::resolve::PreparedDiagnostic;
 use crate::diagnostic::Diagnostic;
 use crate::lexer::Token;
 use crate::target::{OsslAllowlist, TargetProfile};
@@ -137,8 +138,8 @@ pub(crate) fn analyze_ast_with_target_options_cancellable(
     ossl_allowlist: &OsslAllowlist,
     allow_god_mode: bool,
     cancellation: &crate::cancellation::AnalysisCancellationToken,
-) -> Option<Vec<Diagnostic>> {
-    crate::ast_semantic::analyze_ast_with_target_options_and_god_mode_cancellable(
+) -> Option<Vec<PreparedDiagnostic>> {
+    crate::ast_semantic::analyze_ast_prepared_with_target_options_and_god_mode_cancellable(
         ast,
         &syntax.0,
         environment_reliable,
@@ -157,8 +158,8 @@ pub(crate) fn analyze_ast_with_target_options(
     target: TargetProfile,
     ossl_allowlist: &OsslAllowlist,
     allow_god_mode: bool,
-) -> Vec<Diagnostic> {
-    crate::ast_semantic::analyze_ast_with_target_options_and_god_mode(
+) -> Vec<PreparedDiagnostic> {
+    crate::ast_semantic::analyze_ast_prepared_with_target_options_and_god_mode(
         ast,
         &syntax.0,
         environment_reliable,

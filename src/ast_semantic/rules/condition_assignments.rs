@@ -3,7 +3,9 @@
 use crate::ast::{
     AssignmentOperator, Ast, Block, Expression, ExpressionKind, Statement, StatementKind, TopLevel,
 };
+use crate::diagnostic::resolve::PreparedDiagnostic;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Severity};
+use crate::fix::{FixSafety, PreparedFix};
 
 const MAX_CONDITION_ASSIGNMENT_WORK: usize = 65_536;
 
@@ -16,7 +18,7 @@ pub(crate) fn check(
     ast: &Ast,
     syntax_diagnostics: &[Diagnostic],
     environment_reliable: bool,
-) -> Vec<Diagnostic> {
+) -> Vec<PreparedDiagnostic> {
     if !environment_reliable {
         return Vec::new();
     }
@@ -62,13 +64,30 @@ pub(crate) fn check(
                             syntax_diagnostics,
                             &mut work,
                         ) {
-                            Some(true) => diagnostics.push(Diagnostic {
-                                code: "SEM041",
-                                severity: Severity::Warning,
-                                kind: DiagnosticKind::Lint,
-                                message: "plain assignment in an if condition is likely accidental; use '==' for comparison or wrap the assignment in parentheses to mark it as intentional".to_owned(),
-                                span: assignment.operator_span,
-                            }),
+                            Some(true) => diagnostics.push(
+                                PreparedDiagnostic::new(
+                                    "SEM041",
+                                    Severity::Warning,
+                                    DiagnosticKind::Lint,
+                                    "plain assignment in an if condition is likely accidental; use '==' for comparison or wrap the assignment in parentheses to mark it as intentional",
+                                    assignment.operator_span,
+                                )
+                                .with_fix(PreparedFix::new(
+                                    "Mark assignment as intentional",
+                                    FixSafety::Safe,
+                                    vec![
+                                        PreparedFix::insert(
+                                            if_statement.condition.span.start_point(),
+                                            "(",
+                                        ),
+                                        PreparedFix::insert(
+                                            if_statement.condition.span.end_point(),
+                                            ")",
+                                        ),
+                                    ],
+                                )
+                                .with_range(if_statement.condition.span)),
+                            ),
                             Some(false) => {}
                             None => return Vec::new(),
                         }

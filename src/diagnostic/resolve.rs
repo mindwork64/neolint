@@ -5,6 +5,7 @@
 //! local file is substituted.
 
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Severity, Span};
+use crate::fix::{validate_fix_structure, Fix, FixEdit, PreparedFix};
 use crate::preprocessor::{PreprocessDiagnostic, RelatedLocation};
 use crate::source::file::{AnalysisUnitId, SourceId};
 use crate::source::map::{PreparedSpan, SourceMap, SourceSpan, SpanError};
@@ -51,6 +52,8 @@ pub struct PreparedDiagnostic {
     pub span: Span,
     /// Additional prepared ranges.
     pub related: Vec<PreparedSpan>,
+    /// Rule-provided fixes attached to this diagnostic, in prepared coordinates.
+    pub fixes: Vec<PreparedFix>,
 }
 
 impl PreparedDiagnostic {
@@ -69,7 +72,43 @@ impl PreparedDiagnostic {
             message: message.into(),
             span,
             related: Vec::new(),
+            fixes: Vec::new(),
         }
+    }
+
+    /// Convert a plain diagnostic that carries no related ranges or fixes.
+    pub fn from_diagnostic(diagnostic: Diagnostic) -> Self {
+        Self {
+            code: diagnostic.code,
+            severity: diagnostic.severity,
+            kind: diagnostic.kind,
+            message: diagnostic.message,
+            span: diagnostic.span,
+            related: Vec::new(),
+            fixes: Vec::new(),
+        }
+    }
+
+    /// Consume this prepared diagnostic as a plain diagnostic, discarding fixes.
+    pub fn into_diagnostic(self) -> Diagnostic {
+        Diagnostic {
+            code: self.code,
+            severity: self.severity,
+            kind: self.kind,
+            message: self.message,
+            span: self.span,
+        }
+    }
+
+    /// Attach one rule-provided fix.
+    pub fn with_fix(mut self, fix: PreparedFix) -> Self {
+        self.fixes.push(fix);
+        self
+    }
+
+    /// Rule-provided fixes attached to this diagnostic.
+    pub fn fixes(&self) -> &[PreparedFix] {
+        &self.fixes
     }
 }
 
@@ -90,6 +129,7 @@ pub struct RenderedDiagnostic {
     diagnostic: Diagnostic,
     source: SourceId,
     related: Vec<RelatedLocation>,
+    fixes: Vec<Fix>,
 }
 
 impl RenderedDiagnostic {
@@ -114,6 +154,14 @@ impl RenderedDiagnostic {
     /// Related original locations.
     pub fn related(&self) -> &[RelatedLocation] {
         &self.related
+    }
+
+    /// Rule-provided fixes resolved to original-source coordinates.
+    ///
+    /// Only fixes that map directly and unambiguously are present. A fix with
+    /// any unresolvable or conflicting edit is omitted as a whole.
+    pub fn fixes(&self) -> &[Fix] {
+        &self.fixes
     }
 
     /// Convert a preprocessor finding. The map is obtained from the
@@ -148,6 +196,7 @@ impl RenderedDiagnostic {
             },
             source: diagnostic.primary.source(),
             related,
+            fixes: Vec::new(),
         })
     }
 
@@ -181,6 +230,7 @@ impl RenderedDiagnostic {
         let resolved = map.resolve_span(prepared_span)?;
         let primary = resolved.primary();
         let span = map.render_span(primary)?;
+        let fixes = resolve_prepared_fixes(prepared, &diagnostic.fixes, primary.source());
         let mut related = Vec::new();
         for source_span in resolved.related() {
             push_related(map, primary, *source_span, &mut related)?;
@@ -202,6 +252,7 @@ impl RenderedDiagnostic {
             },
             source: primary.source(),
             related,
+            fixes,
         })
     }
 
@@ -228,8 +279,93 @@ impl RenderedDiagnostic {
             diagnostic: diagnostic.diagnostic,
             source,
             related: Vec::new(),
+            fixes: Vec::new(),
         })
     }
+}
+
+/// Resolve every rule fix, dropping any fix with an unmappable edit.
+fn resolve_prepared_fixes(
+    prepared: &crate::preprocessor::PreparedSource,
+    fixes: &[PreparedFix],
+    expected_source: SourceId,
+) -> Vec<Fix> {
+    if fixes.is_empty() {
+        return Vec::new();
+    }
+    let map = prepared.map();
+    let mut resolved = Vec::new();
+    for draft in fixes {
+        if draft.edits.is_empty() {
+            continue;
+        }
+        if let Some(range) = draft.range {
+            let Ok(prepared_span) = prepared.prepared_span(range) else {
+                continue;
+            };
+            let Ok(Some(mapped)) = map.resolve_direct_span(prepared_span) else {
+                continue;
+            };
+            if mapped.source() != expected_source {
+                continue;
+            }
+        }
+        let mut source = None;
+        let mut edits = Vec::with_capacity(draft.edits.len());
+        let mut failed = false;
+        for edit in &draft.edits {
+            let Ok(prepared_span) = prepared.prepared_span(edit.span) else {
+                failed = true;
+                break;
+            };
+            let mapped = if edit.span.start == edit.span.end {
+                map.resolve_direct_point(prepared_span, Some(expected_source))
+            } else {
+                map.resolve_direct_span(prepared_span)
+            };
+            let Ok(Some(mapped)) = mapped else {
+                failed = true;
+                break;
+            };
+            let mapped_source = mapped.source();
+            if mapped_source != expected_source {
+                failed = true;
+                break;
+            }
+            if let Some(existing) = source {
+                if existing != mapped_source {
+                    failed = true;
+                    break;
+                }
+            } else {
+                source = Some(mapped_source);
+            }
+            let Ok(span) = map.render_span(mapped) else {
+                failed = true;
+                break;
+            };
+            edits.push(FixEdit {
+                source: mapped_source,
+                span,
+                replacement: edit.replacement.clone(),
+            });
+        }
+        if failed {
+            continue;
+        }
+        let Some(source) = source else {
+            continue;
+        };
+        let fix = Fix {
+            title: draft.title.clone(),
+            safety: draft.safety,
+            edits,
+        };
+        if source == fix.edits[0].source && validate_fix_structure(&fix).is_ok() {
+            resolved.push(fix);
+        }
+    }
+    resolved
 }
 
 fn push_related(
@@ -266,6 +402,7 @@ pub(crate) fn validate_prepared(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fix::PreparedFixEdit;
     use crate::pipeline::AnalysisRun;
     use crate::preprocessor::PreparedSource;
     use crate::source::file::RunId;
@@ -332,6 +469,156 @@ mod tests {
         );
         assert!(unit.prepared_source().is_some());
         assert!(unit.source_map().is_some());
+    }
+
+    #[test]
+    fn prepared_fixes_resolve_direct_insertions_and_drop_invalid_groups() {
+        let mut run = AnalysisRun::new().unwrap();
+        let text = "if (value = 1) {}";
+        let index = run.add_prepared_text("root.lsl", text).unwrap();
+        let unit = run.unit(index).unwrap();
+        let prepared = unit.prepared_source().unwrap();
+        let start = text.find("value").unwrap();
+        let end = text.find(')').unwrap();
+        let point = |offset: usize| Span {
+            start: offset,
+            end: offset,
+            line: 1,
+            column: offset + 1,
+            end_line: 1,
+            end_column: offset + 1,
+        };
+        let fix = PreparedFix::new(
+            "Mark assignment as intentional",
+            crate::fix::FixSafety::Safe,
+            vec![
+                PreparedFixEdit {
+                    span: point(start),
+                    replacement: "(".to_owned(),
+                },
+                PreparedFixEdit {
+                    span: point(end),
+                    replacement: ")".to_owned(),
+                },
+            ],
+        );
+        let diagnostic = PreparedDiagnostic::new(
+            "SEM041",
+            Severity::Warning,
+            DiagnosticKind::Lint,
+            "fixable",
+            span(start, end),
+        )
+        .with_fix(fix);
+        let rendered = RenderedDiagnostic::from_prepared(diagnostic, prepared).unwrap();
+        assert_eq!(rendered.fixes().len(), 1);
+        assert_eq!(rendered.fixes()[0].edits.len(), 2);
+        assert_eq!(rendered.fixes()[0].edits[0].source, unit.root().unwrap());
+
+        // One invalid edit rejects the whole fix.
+        let invalid = PreparedFix::new(
+            "invalid",
+            crate::fix::FixSafety::Safe,
+            vec![
+                PreparedFixEdit {
+                    span: point(start),
+                    replacement: "(".to_owned(),
+                },
+                PreparedFixEdit {
+                    span: point(text.len() + 10),
+                    replacement: ")".to_owned(),
+                },
+            ],
+        );
+        let diagnostic = PreparedDiagnostic::new(
+            "SEM041",
+            Severity::Warning,
+            DiagnosticKind::Lint,
+            "invalid",
+            span(start, end),
+        )
+        .with_fix(invalid);
+        let rendered = RenderedDiagnostic::from_prepared(diagnostic, prepared).unwrap();
+        assert!(rendered.fixes().is_empty());
+
+        // Ambiguous insertions at one offset are rejected as a conflict.
+        let conflicting = PreparedFix::new(
+            "conflict",
+            crate::fix::FixSafety::Safe,
+            vec![
+                PreparedFixEdit {
+                    span: point(start),
+                    replacement: "(".to_owned(),
+                },
+                PreparedFixEdit {
+                    span: point(start),
+                    replacement: "[".to_owned(),
+                },
+            ],
+        );
+        let diagnostic = PreparedDiagnostic::new(
+            "SEM041",
+            Severity::Warning,
+            DiagnosticKind::Lint,
+            "conflict",
+            span(start, end),
+        )
+        .with_fix(conflicting);
+        let rendered = RenderedDiagnostic::from_prepared(diagnostic, prepared).unwrap();
+        assert!(rendered.fixes().is_empty());
+    }
+
+    #[test]
+    fn prepared_fix_is_dropped_for_macro_expanded_points() {
+        let mut run = AnalysisRun::new().unwrap();
+        let index = run
+            .add_preprocessed_text(
+                "root.lsl",
+                "#define VALUE 1\nif (value = VALUE) {}",
+                crate::preprocessor::PreprocessSettings::full(),
+            )
+            .unwrap();
+        let unit = run.unit(index).unwrap();
+        let prepared = unit.prepared_source().unwrap();
+        let text = prepared.text();
+        let start = text.find("value = 1").expect("expanded assignment");
+        let end = start + "value = 1".len();
+        let point = |offset: usize| Span {
+            start: offset,
+            end: offset,
+            line: 1,
+            column: offset + 1,
+            end_line: 1,
+            end_column: offset + 1,
+        };
+        let fix = PreparedFix::new(
+            "macro fix",
+            crate::fix::FixSafety::Safe,
+            vec![
+                PreparedFixEdit {
+                    span: point(start),
+                    replacement: "(".to_owned(),
+                },
+                PreparedFixEdit {
+                    span: point(end),
+                    replacement: ")".to_owned(),
+                },
+            ],
+        )
+        .with_range(span(start, end));
+        let diagnostic = PreparedDiagnostic::new(
+            "SEM041",
+            Severity::Warning,
+            DiagnosticKind::Lint,
+            "macro",
+            span(start, end),
+        )
+        .with_fix(fix);
+        let rendered = RenderedDiagnostic::from_prepared(diagnostic, prepared).unwrap();
+        assert!(
+            rendered.fixes().is_empty(),
+            "macro-expanded text must never become an edit"
+        );
     }
 
     #[test]

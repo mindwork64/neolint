@@ -22,6 +22,7 @@ pub mod builtins;
 pub mod config;
 pub mod diagnostic;
 pub mod engine;
+pub mod fix;
 pub mod lexer;
 #[cfg(feature = "lsp")]
 pub mod lsp;
@@ -48,6 +49,9 @@ pub use engine::{
     EngineAnalysisError, EngineAnalysisOptions, EngineComparisonReport, RuleComparison,
     RunEngineAnalysis, UnitComparison, UnitEngineAnalysis, MAX_COMPARE_DETAILS_PER_RULE,
     MAX_COMPARE_FINGERPRINTS_PER_ENGINE, SEM_CODES,
+};
+pub use fix::{
+    apply_edits, EditValidationError, Fix, FixEdit, FixSafety, PreparedFix, PreparedFixEdit,
 };
 pub use lexer::{lex, Token, TokenKind};
 pub use parser::{parse, parse_legacy};
