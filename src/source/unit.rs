@@ -704,6 +704,7 @@ impl AnalysisUnit {
                         options,
                         run.syntax.as_slice(),
                         &run.item_token_ranges,
+                        &run.item_has_diagnostics,
                         tokens,
                     ))
                 });

@@ -153,22 +153,25 @@ and diagnostic order follows the manifest. See [project-model.md](project-model.
   cache retains clean top-level items from the latest successful analysis and
   moves them into the next AST when their exact prepared bytes, token boundaries
   and parser options match; unchanged items skip parsing and span relocation.
-  Preprocessing, lexing, whole-program semantics, source mapping and the editor
-  index are always recomputed, so target/config/macro/include changes cannot
-  reuse stale results. The full-analysis fallback remains for misses,
-  invalidation, malformed/ambiguous regions, cancellation and budget eviction.
+  Parser cleanliness is tracked per item, including diagnostics reported at the
+  following token outside that item's AST span. Preprocessing, lexing,
+  whole-program semantics, source mapping and the editor index are always
+  recomputed, so target/config/macro/include changes cannot reuse stale results.
+  The full-analysis fallback remains for misses, invalidation, malformed/
+  ambiguous regions, cancellation and budget eviction.
 - AST semantic analysis and editor indexing now share one parse product; the
   previous second lex/parse for the symbol index is removed for the `ast` and
   `compare` engines.
 - Architecture, invalidation matrix, memory budgets and benchmark evidence:
   [`architecture/lsp-incremental-analysis.md`](architecture/lsp-incremental-analysis.md).
-  Release benchmark on the canonical host (pinned core, 20 warm-ups/100 samples):
-  `plain-300-functions` median-of-runs ~11.76 ms incremental vs ~12.47 ms full
-  (~5.7% faster) and ~12.65 ms at the base commit (~7% faster); a preprocessed
-  include workload was flat within noise. ~362 unchanged items per plain revision
-  were reused; estimated retained state was ~105–190 KiB per root. End-to-end
-  benefit is limited because semantics and index construction dominate; no
-  wall-clock threshold is enforced in CI.
+  Release benchmark on the canonical host (pinned core, 20 warm-ups/100 samples)
+  proves repeated reuse (~362 unchanged items per plain revision; estimated
+  retained state ~105–190 KiB per root), but end-to-end latency is noisy: the
+  original three-run series showed a modest plain-workload gain, while three
+  post-fix revalidation runs were effectively flat on plain and ~3.4% slower on
+  the include workload. Do not treat this as a reliable whole-LSP speedup; the
+  optimization avoids parsing unchanged AST items and removes a duplicate parse
+  for the `ast`/`compare` editor index. No wall-clock threshold is enforced in CI.
 - The VS Code extension is in `editors/vscode`. It includes the production
   `vscode-languageclient` runtime dependency in its VSIX. The release package
   is installed from VSIX; Marketplace publishing is not configured.

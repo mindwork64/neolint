@@ -37,6 +37,7 @@ struct Parser<'a> {
     cancellation: Option<&'a AnalysisCancellationToken>,
     current: usize,
     item_token_ranges: Vec<(usize, usize)>,
+    item_has_diagnostics: Vec<bool>,
     reuse_stats: AstReuseStats,
     diagnostics: Vec<Diagnostic>,
     states_started: bool,
@@ -66,6 +67,7 @@ impl<'a> Parser<'a> {
             cancellation,
             current: 0,
             item_token_ranges: Vec::new(),
+            item_has_diagnostics: Vec::new(),
             reuse_stats: AstReuseStats::default(),
             diagnostics: Vec::new(),
             states_started: false,
@@ -85,9 +87,11 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         while !self.at_end() {
             let before = self.current;
+            let diagnostics_before = self.diagnostics.len();
             if let Some((item, consumed, class)) = self.match_reusable_top_level() {
                 self.item_token_ranges
                     .push((before, before.saturating_add(consumed)));
+                self.item_has_diagnostics.push(false);
                 self.reuse_stats.fragments_reused += 1;
                 self.reuse_stats.reused_bytes +=
                     item_span(&item).end.saturating_sub(item_span(&item).start);
@@ -111,12 +115,12 @@ impl<'a> Parser<'a> {
                     );
                 }
                 if let Some(item) = self.parse_global_declaration() {
-                    self.push_parsed_item(&mut items, item, before);
+                    self.push_parsed_item(&mut items, item, before, diagnostics_before);
                 }
             } else if self.check(TokenKind::KwDefault) || self.check(TokenKind::KwState) {
                 self.states_started = true;
                 let item = TopLevel::State(self.parse_state());
-                self.push_parsed_item(&mut items, item, before);
+                self.push_parsed_item(&mut items, item, before, diagnostics_before);
             } else {
                 let span = self.here_span();
                 self.error_here(
@@ -131,6 +135,7 @@ impl<'a> Parser<'a> {
                         code: Some("PAR001"),
                     }),
                     before,
+                    diagnostics_before,
                 );
             }
             if self.current == before {
@@ -156,12 +161,21 @@ impl<'a> Parser<'a> {
             },
             diagnostics: self.diagnostics,
             item_token_ranges: self.item_token_ranges,
+            item_has_diagnostics: self.item_has_diagnostics,
             stats: self.reuse_stats,
         }
     }
 
-    fn push_parsed_item(&mut self, items: &mut Vec<TopLevel>, item: TopLevel, start: usize) {
+    fn push_parsed_item(
+        &mut self,
+        items: &mut Vec<TopLevel>,
+        item: TopLevel,
+        start: usize,
+        diagnostics_before: usize,
+    ) {
         self.item_token_ranges.push((start, self.current));
+        self.item_has_diagnostics
+            .push(self.diagnostics.len() > diagnostics_before);
         self.reuse_stats.fragments_parsed += 1;
         let span = item_span(&item);
         self.reuse_stats.parsed_bytes += span.end.saturating_sub(span.start);
@@ -2906,6 +2920,7 @@ fn worker_failure_result(tokens: &[Token], reason: &str) -> AstParseOutput {
             span,
         }],
         item_token_ranges: Vec::new(),
+        item_has_diagnostics: Vec::new(),
         stats: AstReuseStats::default(),
     }
 }

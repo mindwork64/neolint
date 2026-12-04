@@ -17,8 +17,9 @@
 //! - the surrounding top-level context cannot change its diagnostics
 //!   (a declaration is only reused before any state; a state only when the
 //!   default-state rules that apply to it are unchanged);
-//! - it produced no parser diagnostics overlapping its span, so no diagnostic
-//!   has to be relocated or replayed.
+//! - parsing that item emitted no parser diagnostics (including errors reported
+//!   at a following token outside the item's AST span), so no diagnostic has to
+//!   be replayed.
 //!
 //! Anything else is parsed by the full parser. Reuse never changes the
 //! observable AST or diagnostic stream; it only skips work.
@@ -64,6 +65,13 @@ pub(crate) struct AstParseOutput {
     pub(crate) diagnostics: Vec<Diagnostic>,
     /// Half-open token ranges of `ast.items`, in source order.
     pub(crate) item_token_ranges: Vec<(usize, usize)>,
+    /// Whether parsing each corresponding top-level item emitted a diagnostic.
+    ///
+    /// Parser diagnostics are not guaranteed to overlap the item's AST span:
+    /// for example, a missing semicolon is reported at the next token, possibly
+    /// on a later line. Keep this provenance instead of inferring cleanliness
+    /// from diagnostic offsets.
+    pub(crate) item_has_diagnostics: Vec<bool>,
     /// Reuse counters for this parse.
     pub(crate) stats: AstReuseStats,
 }
@@ -113,9 +121,9 @@ pub(crate) struct ReuseSource {
 impl ReuseSource {
     /// Build a reuse source from one completed parse.
     ///
-    /// Items with any overlapping parser diagnostic are excluded, as are
-    /// explicit error placeholders and items that reach end-of-file (an
-    /// unterminated delimiter reports its error at EOF, outside the item span).
+    /// Items whose parse emitted any parser diagnostic are excluded, even when
+    /// that diagnostic points beyond the item's AST span. Explicit error
+    /// placeholders and items that reach end-of-file are also excluded.
     /// Context flags are enforced again by the parser at reuse time.
     pub(crate) fn from_parse(
         ast: Arc<Ast>,
@@ -123,13 +131,23 @@ impl ReuseSource {
         options: AstParseOptions,
         diagnostics: &[Diagnostic],
         item_token_ranges: &[(usize, usize)],
+        item_has_diagnostics: &[bool],
         tokens: &[Token],
     ) -> Self {
         let mut items = Vec::new();
-        if item_token_ranges.len() == ast.items.len() {
-            for (item_index, (item, &(token_start, token_end))) in
-                ast.items.iter().zip(item_token_ranges).enumerate()
+        if item_token_ranges.len() == ast.items.len()
+            && item_has_diagnostics.len() == ast.items.len()
+        {
+            for (item_index, ((item, &(token_start, token_end)), &has_diagnostics)) in ast
+                .items
+                .iter()
+                .zip(item_token_ranges)
+                .zip(item_has_diagnostics)
+                .enumerate()
             {
+                if has_diagnostics {
+                    continue;
+                }
                 let class = match item {
                     TopLevel::Global(_) | TopLevel::Function(_) => FragmentClass::Declaration,
                     TopLevel::State(state) => {
@@ -706,6 +724,7 @@ mod tests {
             options,
             &output.diagnostics,
             &output.item_token_ranges,
+            &output.item_has_diagnostics,
             &tokens,
         )
     }
@@ -793,6 +812,28 @@ mod tests {
         ] {
             assert_incremental_matches_full(malformed, options, Some(&mut table));
         }
+    }
+
+    #[test]
+    fn does_not_reuse_item_when_its_diagnostic_is_reported_after_its_span() {
+        let options = AstParseOptions::lsl();
+        let original = "integer g;\ninteger h\ninteger j = 1;\n\ndefault { state_entry() {} }\n";
+        let mut table = reuse_source(original, options);
+        let malformed_start = original.find("integer h").unwrap();
+        assert!(
+            table
+                .items
+                .iter()
+                .all(|item| item.span.start != malformed_start),
+            "the declaration missing its semicolon must not enter the reuse table"
+        );
+
+        let edited = original.replace("j = 1", "j = 2");
+        let output = assert_incremental_matches_full(&edited, options, Some(&mut table));
+        assert!(output.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "PAR007"
+                && diagnostic.message == "expected ';' after global declaration"
+        }));
     }
 
     #[test]

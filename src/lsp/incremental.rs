@@ -331,6 +331,7 @@ mod tests {
             crate::ast::AstParseOptions::lsl(),
             &output.diagnostics,
             &output.item_token_ranges,
+            &output.item_has_diagnostics,
             &tokens,
         ))
     }

@@ -61,8 +61,10 @@ The reusable unit is one **clean top-level item** from the typed AST:
 Items are retained only when all of the following hold:
 
 - the item is not `TopLevel::Error`;
-- no AST parser diagnostic overlaps the inclusive item span (this excludes
-  `PAR009`, `PAR013`, `PAR014` and every malformed/recovery path);
+- parsing the item emitted no AST parser diagnostic; this is tracked directly
+  per top-level item, because a missing-semicolon error may point at the next
+  token outside the malformed item's span (the overlap check remains an
+  additional conservative guard);
 - the item does not end at the end of the prepared buffer (unterminated EOF
   recovery reports diagnostics outside the item span);
 - the item includes at least two tokens (the lookup bucket width).
@@ -77,6 +79,7 @@ A later parse reuses an item only when:
    byte slice, and the next token does not start inside it (identical bytes at a
    token boundary lex to the same token sequence, so no separate token hash is
    needed);
+4. parsing the retained item emitted no parser diagnostics;
 5. the top-level context cannot change its diagnostics:
    - a declaration is reused only before any state (`PAR009` would otherwise be
      required);
@@ -330,16 +333,38 @@ The retained parse adds no measurable RSS beyond run-to-run noise (at most about
 0.2 MiB here); estimated retained bytes are 105–190 KiB, far below the 8 MiB
 per-root budget.
 
+### Post-fix revalidation
+
+After adding per-item parser-diagnostic provenance (including diagnostics whose
+span falls outside the malformed item's AST span), the release benchmark was
+repeated three more times with the same pinned-core, 20-warm-up/100-sample
+methodology. Every run passed the diagnostics-equivalence assertion. Median of
+the three run medians:
+
+| Workload | Incremental median | Full median | Observed difference |
+|---|---:|---:|---:|
+| plain-300-functions | 12.755 ms | 12.702 ms | +0.4% (effectively flat) |
+| preprocessed-include | 5.522 ms | 5.339 ms | +3.4% slower |
+
+Reuse remained at 36,241 / 19,321 reused items per 100 measured revisions, with
+303 / 162 retained fragments and estimated cache sizes of 190,608 / 106,802
+bytes. RSS differences varied in direction between runs and remained within
+normal process noise. One include p95 sample was an outlier (10.303 ms); the
+other two were 5.629 and 5.906 ms. These measurements do not establish an
+end-to-end speedup: treat whole-server latency as flat/noisy. The guaranteed
+optimization is the work avoided by reusing unchanged AST items and by sharing
+the parse product with the editor index.
+
 Interpretation:
 
-- The plain declaration/function workload shows a small but repeatable
-  end-to-end median improvement of roughly 4–7% against the full-analysis
-  fallback and roughly 7% against the base commit. Parsing is a minority of
-  total LSP reanalysis time: preprocessing, whole-program semantics, source
-  mapping and rebuilding the editor index are always recomputed.
-- The include workload is flat within run-to-run variance. Preprocessing and
-  whole-program passes dominate, and the included functions are only a small
-  part of the prepared buffer.
+- The original three-run series showed a small end-to-end improvement on the
+  plain workload, but this effect was not reproduced consistently: see the
+  post-fix revalidation below. Parsing is a minority of total LSP reanalysis
+  time; preprocessing, whole-program semantics, source mapping and rebuilding
+  the editor index are always recomputed.
+- The include workload was flat within the original run-to-run variance.
+  Preprocessing and whole-program passes dominate, and the included functions
+  are only a small part of the prepared buffer.
 - Parsing work itself is skipped substantially: a parser-only release
   micro-measurement of a 100-function, 30-statement-per-function buffer measured
   ~5.54 ms for a full parse versus ~2.83 ms with reuse of 101 items (about 49%

@@ -70,6 +70,7 @@ impl AstSyntax {
             ast: Arc::new(output.ast),
             syntax: Self(output.diagnostics),
             item_token_ranges: output.item_token_ranges,
+            item_has_diagnostics: output.item_has_diagnostics,
             stats: output.stats,
         })
     }
@@ -88,6 +89,8 @@ pub(crate) struct AstParseRun {
     pub(crate) syntax: AstSyntax,
     /// Half-open token ranges of `ast.items`.
     pub(crate) item_token_ranges: Vec<(usize, usize)>,
+    /// Whether parsing each corresponding top-level item emitted a diagnostic.
+    pub(crate) item_has_diagnostics: Vec<bool>,
     /// Reuse counters for this parse.
     pub(crate) stats: AstReuseStats,
 }
