@@ -38,7 +38,7 @@ pipeline {
                     node --version
                     npm --version
                     node -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major !== 24 || minor < 15) process.exit(1)'
-                    npm --version | grep -Eq '^12\.'
+                    test "$(npm --version | cut -d. -f1)" = "12"
                     python3 --version
                 '''
             }
