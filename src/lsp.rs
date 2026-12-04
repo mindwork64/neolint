@@ -8,13 +8,14 @@
 mod incremental;
 
 use crate::ast::reuse::ReuseSource;
-use crate::ast::{AssignmentOperator, ExpressionKind, Statement, StatementKind, TopLevel};
+use crate::ast::TopLevel;
 use crate::ast_semantic::scopes::{type_name, ScopeTree, Symbol, SymbolKind};
 use crate::builtins::{self, Signature};
 use crate::cancellation::AnalysisCancellationToken;
 use crate::config::LintConfig;
 use crate::diagnostic::{Severity, Span};
 use crate::engine::{AnalysisEngine, EngineAnalysisOptions};
+use crate::fix::{Fix, FixSafety};
 use crate::pipeline::{AnalysisRun, CancellableSetupError};
 use crate::preprocessor::PreprocessSettings;
 use crate::project::ProjectManifest;
@@ -49,7 +50,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 const SERVER_NAME: &str = "NeoLint";
-const MAX_CODE_ACTION_TARGET_WORK: usize = 65_536;
 
 /// Run the NeoLint language server over standard input/output.
 ///
@@ -341,6 +341,7 @@ struct AnalysisResult {
     dependency_revisions: HashMap<PathBuf, HashMap<Url, u64>>,
     diagnostics: Result<RootDiagnostics, String>,
     symbols: Option<Arc<ScriptSymbolIndex>>,
+    fixes: Vec<RootFix>,
 }
 
 struct AnalyzedDocument {
@@ -348,14 +349,26 @@ struct AnalyzedDocument {
     dependencies: HashSet<PathBuf>,
     dependencies_complete: bool,
     symbols: Arc<ScriptSymbolIndex>,
+    fixes: Vec<RootFix>,
     /// AST parse product, retained only by the incremental LSP path.
     parse: Option<AstAnalysisProduct>,
+}
+
+/// One rule fix anchored to a published diagnostic and open document snapshot.
+#[derive(Debug, Clone, PartialEq)]
+struct RootFix {
+    diagnostic: LspDiagnostic,
+    uri: Url,
+    version: i32,
+    revision: u64,
+    fix: Fix,
 }
 
 struct CachedScriptSymbols {
     version: i32,
     revision: u64,
     index: Arc<ScriptSymbolIndex>,
+    fixes: Vec<RootFix>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -379,8 +392,6 @@ struct ScriptSymbolIndex {
     function_snippets: HashMap<usize, String>,
     /// Plain-text calls used when the client does not support snippets.
     function_plain_calls: HashMap<usize, String>,
-    /// SEM041 operator ranges mapped to directly editable root expressions.
-    quick_fix_targets: HashMap<(usize, usize), Span>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -693,12 +704,13 @@ fn analysis_worker_loop(
             }
             Err(error) => Err(error),
         };
-        let (mut dependencies, dependencies_complete, diagnostics, symbols) = match result {
+        let (mut dependencies, dependencies_complete, diagnostics, symbols, fixes) = match result {
             Ok(analysis) => (
                 analysis.dependencies,
                 analysis.dependencies_complete,
                 Ok(analysis.diagnostics),
                 Some(analysis.symbols),
+                analysis.fixes,
             ),
             Err(AnalyzeDocumentError::Failure(error)) => {
                 let dependencies = task
@@ -707,7 +719,7 @@ fn analysis_worker_loop(
                     .ok()
                     .map(|path| HashSet::from([normalize_path(&path)]))
                     .unwrap_or_default();
-                (dependencies, false, Err(error), None)
+                (dependencies, false, Err(error), None, Vec::new())
             }
             Err(AnalyzeDocumentError::Cancelled) => continue,
         };
@@ -728,6 +740,7 @@ fn analysis_worker_loop(
                 dependency_revisions,
                 diagnostics,
                 symbols,
+                fixes,
             })
             .is_err()
         {
@@ -1307,6 +1320,7 @@ fn handle_analysis_result(
                         version: result.root_version,
                         revision: result.root_revision,
                         index,
+                        fixes: result.fixes,
                     },
                 );
             }
@@ -1483,6 +1497,7 @@ fn analyze_document_with_reuse(
 
     let mut output = HashMap::<Url, Vec<LspDiagnostic>>::new();
     output.entry(root_uri.clone()).or_default();
+    let mut fixes = Vec::new();
     let root_source = unit.root();
 
     for rendered in analysis.diagnostics() {
@@ -1556,6 +1571,28 @@ fn analyze_document_with_reuse(
             },
             ..Default::default()
         };
+        // A fix belongs to the source document that owns the diagnostic, not
+        // necessarily the analysis root. Open include buffers are first-class
+        // edit targets when the source map proves every edit is direct.
+        if let Some(open_source) = open_documents.get(&source_uri) {
+            for fix in rendered.fixes() {
+                if fix.safety != FixSafety::Safe
+                    || fix
+                        .edits
+                        .iter()
+                        .any(|edit| edit.source != rendered.source())
+                {
+                    continue;
+                }
+                fixes.push(RootFix {
+                    diagnostic: diagnostic.clone(),
+                    uri: source_uri.clone(),
+                    version: open_source.version,
+                    revision: open_source.revision,
+                    fix: fix.clone(),
+                });
+            }
+        }
         output.entry(source_uri).or_default().push(diagnostic);
     }
     if cancellation.is_cancelled() {
@@ -1603,6 +1640,7 @@ fn analyze_document_with_reuse(
         dependencies,
         dependencies_complete,
         symbols,
+        fixes,
         parse: ast_product,
     })
 }
@@ -1810,24 +1848,6 @@ fn build_symbol_index_for_ast(
     // exposing it to the editor. This keeps the index deterministic across
     // analyses and identical between incremental and full parses.
     scope_ranges.sort_by_key(|((start, end), _)| (*start, *end));
-    let mut quick_fix_targets = HashMap::new();
-    for (operator_span, expression_span) in collect_sem041_assignment_spans(ast, cancellation)? {
-        if cancellation.is_cancelled() {
-            return None;
-        }
-        let Some(operator) = map_direct_edit_span(prepared, root_source, operator_span) else {
-            continue;
-        };
-        let Some(expression) = map_direct_edit_span(prepared, root_source, expression_span) else {
-            continue;
-        };
-        if expression.start <= operator.start
-            && operator.start < operator.end
-            && operator.end <= expression.end
-        {
-            quick_fix_targets.insert((operator.start, operator.end), expression);
-        }
-    }
     let mut symbol_declaration_starts = HashMap::new();
     for (scope_index, scope) in scopes.scopes().iter().enumerate() {
         for symbol in &scope.symbols {
@@ -1853,186 +1873,7 @@ fn build_symbol_index_for_ast(
         function_signatures,
         function_snippets,
         function_plain_calls,
-        quick_fix_targets,
     })
-}
-
-/// Collect only the root `if`-condition assignments covered by SEM041.
-/// The returned spans are still in prepared-source coordinates.
-fn collect_sem041_assignment_spans(
-    ast: &crate::ast::Ast,
-    cancellation: &AnalysisCancellationToken,
-) -> Option<Vec<(Span, Span)>> {
-    let mut pending = Vec::<&Statement>::new();
-    let mut work = 0usize;
-    for item in &ast.items {
-        if cancellation.is_cancelled() {
-            return None;
-        }
-        work = work.saturating_add(1);
-        if work > MAX_CODE_ACTION_TARGET_WORK {
-            return Some(Vec::new());
-        }
-        match item {
-            TopLevel::Function(function) => {
-                if let Some(body) = &function.body {
-                    if !queue_code_action_statements(
-                        &mut pending,
-                        body.statements.iter().rev(),
-                        MAX_CODE_ACTION_TARGET_WORK,
-                    ) {
-                        return Some(Vec::new());
-                    }
-                }
-            }
-            TopLevel::State(state) => {
-                for event in state.events.iter().rev() {
-                    if let Some(body) = &event.body {
-                        if !queue_code_action_statements(
-                            &mut pending,
-                            body.statements.iter().rev(),
-                            MAX_CODE_ACTION_TARGET_WORK,
-                        ) {
-                            return Some(Vec::new());
-                        }
-                    }
-                }
-            }
-            TopLevel::Global(_) | TopLevel::Error(_) => {}
-        }
-    }
-
-    let mut fixes = Vec::new();
-    while let Some(statement) = pending.pop() {
-        if cancellation.is_cancelled() {
-            return None;
-        }
-        work = work.saturating_add(1);
-        if work > MAX_CODE_ACTION_TARGET_WORK {
-            return Some(Vec::new());
-        }
-        let remaining_budget = MAX_CODE_ACTION_TARGET_WORK.saturating_sub(work);
-        match &statement.kind {
-            StatementKind::Block(block) => {
-                if !queue_code_action_statements(
-                    &mut pending,
-                    block.statements.iter().rev(),
-                    remaining_budget,
-                ) {
-                    return Some(Vec::new());
-                }
-            }
-            StatementKind::If(if_statement) => {
-                if let ExpressionKind::Assignment(assignment) = &if_statement.condition.kind {
-                    if assignment.operator == AssignmentOperator::Assign {
-                        fixes.push((assignment.operator_span, if_statement.condition.span));
-                    }
-                }
-                if let Some(else_branch) = &if_statement.else_branch {
-                    if !queue_code_action_statements(
-                        &mut pending,
-                        std::iter::once(else_branch.as_ref()),
-                        remaining_budget,
-                    ) {
-                        return Some(Vec::new());
-                    }
-                }
-                if !queue_code_action_statements(
-                    &mut pending,
-                    std::iter::once(if_statement.then_branch.as_ref()),
-                    remaining_budget,
-                ) {
-                    return Some(Vec::new());
-                }
-            }
-            StatementKind::For(for_statement) => {
-                if !queue_code_action_statements(
-                    &mut pending,
-                    std::iter::once(for_statement.body.as_ref()),
-                    remaining_budget,
-                ) {
-                    return Some(Vec::new());
-                }
-            }
-            StatementKind::While(while_statement) => {
-                if !queue_code_action_statements(
-                    &mut pending,
-                    std::iter::once(while_statement.body.as_ref()),
-                    remaining_budget,
-                ) {
-                    return Some(Vec::new());
-                }
-            }
-            StatementKind::DoWhile(do_while) => {
-                if !queue_code_action_statements(
-                    &mut pending,
-                    std::iter::once(do_while.body.as_ref()),
-                    remaining_budget,
-                ) {
-                    return Some(Vec::new());
-                }
-            }
-            StatementKind::Switch(switch) => {
-                for arm in switch.arms.iter().rev() {
-                    if !queue_code_action_statements(
-                        &mut pending,
-                        arm.statements.iter().rev(),
-                        remaining_budget,
-                    ) {
-                        return Some(Vec::new());
-                    }
-                }
-            }
-            StatementKind::Empty
-            | StatementKind::Local(_)
-            | StatementKind::Return(_)
-            | StatementKind::Jump(_)
-            | StatementKind::StateChange(_)
-            | StatementKind::Label(_)
-            | StatementKind::Expression(_)
-            | StatementKind::Break(_)
-            | StatementKind::Error(_) => {}
-        }
-    }
-    Some(fixes)
-}
-
-/// Add nodes to the iterative AST walk only while its pending + processed work
-/// remains below the bound. On overflow the caller omits all fixes, not analysis.
-fn queue_code_action_statements<'a>(
-    pending: &mut Vec<&'a Statement>,
-    statements: impl Iterator<Item = &'a Statement>,
-    remaining_budget: usize,
-) -> bool {
-    for statement in statements {
-        if pending.len() >= remaining_budget {
-            return false;
-        }
-        pending.push(statement);
-    }
-    true
-}
-
-/// Map an AST span to the editor buffer only when the complete span consists
-/// of contiguous, byte-identical root text. Do not construct edits over macro
-/// expansions, includes, removed directive gaps or generated source.
-fn map_direct_edit_span(
-    prepared: Option<&crate::preprocessor::PreparedSource>,
-    root_source: Option<crate::source::SourceId>,
-    span: Span,
-) -> Option<Span> {
-    match (prepared, root_source) {
-        (Some(prepared), Some(root_source)) => {
-            let prepared_span = prepared.prepared_span(span).ok()?;
-            let source_span = prepared
-                .map()
-                .resolve_direct_span(prepared_span, root_source)
-                .ok()??;
-            prepared.map().render_span(source_span).ok()
-        }
-        (None, _) => Some(span),
-        (Some(_), None) => None,
-    }
 }
 
 /// Resolve every root-source segment covered by an AST/prepared span.
@@ -2223,6 +2064,7 @@ fn code_actions_at(
     document_changes_support: bool,
 ) -> Vec<CodeActionOrCommand> {
     if !quickfix_support
+        || !document_changes_support
         || params
             .context
             .only
@@ -2232,80 +2074,124 @@ fn code_actions_at(
         return Vec::new();
     }
     let uri = &params.text_document.uri;
-    let Some((document, index)) = current_symbol_index(state, uri) else {
+    let Some(document) = state.documents.get(uri) else {
         return Vec::new();
     };
+
+    // Fixes can originate from any current root analysis that includes this
+    // document. The document's own version and revision are checked separately
+    // from the root cache's snapshot so an include edit cannot reuse stale fixes.
+    let mut matching_fixes = Vec::new();
+    for (root_uri, cached) in &state.symbols_by_root {
+        let Some(root_document) = state.documents.get(root_uri) else {
+            continue;
+        };
+        if cached.version != root_document.version || cached.revision != root_document.revision {
+            continue;
+        }
+        for anchored in &cached.fixes {
+            if &anchored.uri == uri
+                && anchored.version == document.version
+                && anchored.revision == document.revision
+            {
+                matching_fixes.push(anchored);
+            }
+        }
+    }
+
     let mut actions = Vec::new();
     let mut emitted = HashSet::new();
 
-    for diagnostic in &params.context.diagnostics {
-        let Some(lsp_types::NumberOrString::String(code)) = diagnostic.code.as_ref() else {
-            continue;
-        };
-        if code != "SEM041" || diagnostic.source.as_deref() != Some(SERVER_NAME) {
-            continue;
-        }
-        let Ok(Some(start)) = position_to_offset(&document.text, diagnostic.range.start) else {
-            continue;
-        };
-        let Ok(Some(end)) = position_to_offset(&document.text, diagnostic.range.end) else {
-            continue;
-        };
-        if start >= end {
-            continue;
-        }
-        let Some(expression) = index.quick_fix_targets.get(&(start, end)).copied() else {
-            continue;
-        };
-        if !emitted.insert((expression.start, expression.end))
-            || expression.start >= expression.end
-            || !document.text.is_char_boundary(expression.start)
-            || !document.text.is_char_boundary(expression.end)
-        {
-            continue;
-        }
-        let Ok(edit_range) = span_to_range(&document.text, expression) else {
-            continue;
-        };
-        let original_expression = &document.text[expression.start..expression.end];
-        let edit = TextEdit::new(edit_range, format!("({original_expression})"));
-        let workspace_edit = if document_changes_support {
-            WorkspaceEdit {
+    for requested in &params.context.diagnostics {
+        for anchored in &matching_fixes {
+            // The fix must belong to this exact open document snapshot.
+            if &anchored.uri != uri
+                || anchored.version != document.version
+                || anchored.revision != document.revision
+            {
+                continue;
+            }
+            if anchored.fix.safety != FixSafety::Safe
+                || !diagnostic_matches(&anchored.diagnostic, requested)
+                || crate::fix::validate_fix_structure(&anchored.fix).is_err()
+            {
+                continue;
+            }
+            let mut edits = Vec::with_capacity(anchored.fix.edits.len());
+            let mut failed = false;
+            for edit in &anchored.fix.edits {
+                let Ok(range) = span_to_range(&document.text, edit.span) else {
+                    failed = true;
+                    break;
+                };
+                edits.push(OneOf::Left(TextEdit::new(range, edit.replacement.clone())));
+            }
+            if failed || edits.is_empty() {
+                continue;
+            }
+            // Deterministic edit order independent of rule traversal order.
+            edits.sort_by_key(|edit| match edit {
+                OneOf::Left(edit) => (
+                    edit.range.start.line,
+                    edit.range.start.character,
+                    edit.range.end.line,
+                    edit.range.end.character,
+                ),
+                OneOf::Right(_) => (u32::MAX, u32::MAX, u32::MAX, u32::MAX),
+            });
+            let workspace_edit = WorkspaceEdit {
                 document_changes: Some(DocumentChanges::Edits(vec![TextDocumentEdit {
                     text_document: OptionalVersionedTextDocumentIdentifier::new(
                         uri.clone(),
                         document.version,
                     ),
-                    edits: vec![OneOf::Left(edit)],
+                    edits,
                 }])),
                 ..Default::default()
-            }
-        } else {
-            WorkspaceEdit {
-                changes: Some(HashMap::from([(uri.clone(), vec![edit])])),
+            };
+            let action = CodeActionOrCommand::CodeAction(CodeAction {
+                title: anchored.fix.title.clone(),
+                kind: Some(CodeActionKind::QUICKFIX),
+                diagnostics: Some(vec![anchored.diagnostic.clone()]),
+                edit: Some(workspace_edit),
+                is_preferred: is_preferred_support.then_some(true),
                 ..Default::default()
+            });
+            let key = serde_json::to_string(&action).unwrap_or_default();
+            if emitted.insert(key) {
+                actions.push(action);
             }
-        };
-        actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-            title: "Mark assignment as intentional".to_owned(),
-            kind: Some(CodeActionKind::QUICKFIX),
-            diagnostics: Some(vec![diagnostic.clone()]),
-            edit: Some(workspace_edit),
-            is_preferred: is_preferred_support.then_some(true),
-            ..Default::default()
-        }));
+        }
     }
     actions
+}
+
+/// A requested code-action diagnostic must match the diagnostic the fix was
+/// published with. This prevents an unrelated or forged diagnostic from
+/// activating a fix for a different finding at the same position.
+fn diagnostic_matches(published: &LspDiagnostic, requested: &LspDiagnostic) -> bool {
+    published.code == requested.code
+        && published.range == requested.range
+        && published.message == requested.message
+        && published.source == requested.source
+}
+
+fn current_cached_symbols<'a>(
+    state: &'a ServerState,
+    uri: &Url,
+) -> Option<(&'a DocumentState, &'a CachedScriptSymbols)> {
+    let document = state.documents.get(uri)?;
+    let cached = state.symbols_by_root.get(uri)?;
+    (cached.version == document.version && cached.revision == document.revision)
+        .then_some((document, cached))
 }
 
 fn current_symbol_index<'a>(
     state: &'a ServerState,
     uri: &Url,
 ) -> Option<(&'a DocumentState, &'a ScriptSymbolIndex)> {
-    let document = state.documents.get(uri)?;
-    let cached = state.symbols_by_root.get(uri)?;
-    (cached.version == document.version && cached.revision == document.revision)
-        .then_some((document, cached.index.as_ref()))
+    let (document, cached) = current_cached_symbols(state, uri)?;
+    Some((document, cached.index.as_ref()))
 }
 
 fn hover_at(state: &ServerState, params: &TextDocumentPositionParams) -> Option<Hover> {
@@ -3305,6 +3191,7 @@ mod tests {
             ]),
             diagnostics: Ok(HashMap::new()),
             symbols: None,
+            fixes: Vec::new(),
         };
 
         assert!(analysis_snapshot_is_current(&state, &result));
@@ -3411,6 +3298,7 @@ mod tests {
             dependency_revisions: HashMap::new(),
             diagnostics: Ok(HashMap::new()),
             symbols: None,
+            fixes: Vec::new(),
         };
 
         assert!(analysis_snapshot_is_current(&state, &result));
@@ -3526,6 +3414,7 @@ mod tests {
             dependency_revisions: snapshot,
             diagnostics: Ok(HashMap::new()),
             symbols: None,
+            fixes: Vec::new(),
         };
         assert!(analysis_snapshot_is_current(&state, &result));
 
@@ -4265,10 +4154,6 @@ mod tests {
             actual.function_plain_calls, expected.function_plain_calls,
             "plain calls differ"
         );
-        assert_eq!(
-            actual.quick_fix_targets, expected.quick_fix_targets,
-            "quick-fix targets differ"
-        );
         assert!(
             actual.scope_tree == expected.scope_tree,
             "scope tree differs"
@@ -4300,6 +4185,7 @@ mod tests {
                     version: document.version,
                     revision: document.revision,
                     index: Arc::clone(&analysis.symbols),
+                    fixes: analysis.fixes.clone(),
                 },
             )]),
             dependencies_by_root: HashMap::new(),
@@ -4325,26 +4211,12 @@ mod tests {
             digest.push(json!(definition_at(&state, &params)));
             digest.push(json!(completion_at(&state, &params, true)));
         }
-        for ((start, end), _) in analysis.symbols.quick_fix_targets.iter().take(4) {
-            let (Ok(start), Ok(end)) = (
-                offset_to_position(&document.text, *start),
-                offset_to_position(&document.text, *end),
-            ) else {
-                continue;
-            };
-            let diagnostic = LspDiagnostic {
-                range: Range::new(start, end),
-                severity: Some(DiagnosticSeverity::WARNING),
-                code: Some(lsp_types::NumberOrString::String("SEM041".to_owned())),
-                source: Some(SERVER_NAME.to_owned()),
-                message: "bare assignment in condition".to_owned(),
-                ..Default::default()
-            };
+        for anchored in analysis.fixes.iter().take(4) {
             let params = CodeActionParams {
                 text_document: lsp_types::TextDocumentIdentifier { uri: uri.clone() },
-                range: Range::new(start, end),
+                range: anchored.diagnostic.range,
                 context: lsp_types::CodeActionContext {
-                    diagnostics: vec![diagnostic],
+                    diagnostics: vec![anchored.diagnostic.clone()],
                     ..Default::default()
                 },
                 work_done_progress_params: Default::default(),

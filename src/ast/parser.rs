@@ -2850,6 +2850,7 @@ fn run_parser(
 }
 
 /// Parse on the dedicated parser stack, returning `None` when cancelled.
+#[cfg(any(feature = "lsp", test))]
 pub(crate) fn parse_ast_with_options_cancellable(
     tokens: &[Token],
     options: AstParseOptions,

@@ -383,6 +383,15 @@ no Legacy counterpart to migrate. Legacy remains frozen and emits none of them.
   condition. An extra pair of grouping parentheses marks an intentional
   assignment. Compound assignments and assignments nested in larger
   expressions are outside the rule.
+- SEM041 owns exactly one fix, **Mark assignment as intentional**. The rule
+  returns it through the shared `PreparedFix` API with two zero-width
+  insertions: `(` at the start and `)` at the end of the complete assignment
+  expression. The fix is `Safe` only because the AST spans cover the whole
+  expression and the transformation adds grouping without changing bytes inside
+  it. The rule never replaces `=` with `==`, and never edits an operator.
+  Source-map resolution, macro/include/generated exclusion, conflict validation
+  and document-version anchoring are adapter responsibilities; the rule does
+  not know LSP URIs, document versions or filesystem paths.
 - SEM042 propagates known event contexts through matched direct calls to
   user-defined functions. Detection-only built-ins are checked against their
   documented event contexts; unknown extension events and unreachable helper

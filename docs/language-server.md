@@ -198,21 +198,33 @@ unrelated open scripts elsewhere in the workspace.
 
 ## Quick fixes
 
-The server provides the `quickfix` code-action kind for the AST `SEM041`
-warning (a plain assignment used as the root expression of an `if` condition).
-The **Mark assignment as intentional** action adds one pair of parentheses
-around that condition expression. Parentheses are the documented way to mark
-this exact construct as intentional, and the edit preserves the assignment
-operator and runtime behavior.
+Quick fixes are rule-provided, not reconstructed by the LSP. Analysis keeps
+every `Safe` fix attached to the diagnostic that produced it; the adapter never
+maps a diagnostic code to an edit and never re-walks the AST to guess one.
 
-The server deliberately does not offer to replace `=` with `==`: that changes
-program behavior and the diagnostic alone cannot establish that comparison was
-intended. A quick fix is emitted only when the complete expression and its
-operator map to one contiguous, byte-identical range of the open root buffer.
-Macro expansions, include-origin text, generated text and expressions crossing
-removed preprocessor gaps are excluded rather than guessed. The edit is tied to
-the document version from which the action was computed when the client supports
-versioned document changes.
+The first rule with a safe fix is AST `SEM041` (a plain assignment used as the
+root expression of an `if` condition). The **Mark assignment as intentional**
+action inserts one pair of parentheses around the whole assignment expression.
+It preserves the assignment operator, formatting and runtime behavior and never
+replaces `=` with `==`.
+
+The server offers a fix only when every edit maps directly and unambiguously
+to the same open source document, and only when the anchored fix was computed
+for that document's current version and server-local revision. This applies to
+both a root `.lsl` document and an open `.inc`/`.h` document that supplied included
+text. The action is attached to the document that owns the diagnostic, even
+when the diagnostic was produced by another root's analysis. Macro expansions,
+generated text, ambiguous insertion boundaries and ranges crossing removed
+preprocessor gaps are rejected. A single fix may not span multiple documents;
+every edit in its group must target the URI queried by the code-action request.
+
+Each action is returned as a versioned `WorkspaceEdit.documentChanges`
+`TextDocumentEdit` containing the exact document URI and expected document
+version. The server never falls back to unversioned `WorkspaceEdit.changes`:
+if the client does not advertise versioned `documentChanges` support, no action
+is returned. Clients can therefore reject a stale edit when the document version
+changed. An unrelated, forged or stale diagnostic cannot activate a fix, and a
+fix is never offered from a cancelled or superseded analysis.
 
 ## Build and run
 

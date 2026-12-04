@@ -34,9 +34,10 @@ use neolint::{
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
@@ -102,6 +103,7 @@ fn run() -> i32 {
     let mut god_mode_cli = false;
     let mut include_dirs_cli = Vec::new();
     let mut engine_override = None;
+    let mut fix_mode: Option<FixMode> = None;
     let mut args = env::args().skip(1);
 
     while let Some(arg) = args.next() {
@@ -115,6 +117,20 @@ fn run() -> i32 {
                 return 0;
             }
             "--tokens" => show_tokens = true,
+            "--fix" => {
+                if fix_mode.is_some() {
+                    eprintln!("neolint: --fix and --fix-dry-run are mutually exclusive");
+                    return 2;
+                }
+                fix_mode = Some(FixMode::Apply);
+            }
+            "--fix-dry-run" => {
+                if fix_mode.is_some() {
+                    eprintln!("neolint: --fix and --fix-dry-run are mutually exclusive");
+                    return 2;
+                }
+                fix_mode = Some(FixMode::DryRun);
+            }
             "--preprocess" => preprocess_flag = true,
             "--dialect" => {
                 let Some(value) = args.next() else {
@@ -419,7 +435,17 @@ fn run() -> i32 {
                 config,
             });
         }
-        return run_project_units(&jobs, format, show_tokens, god_mode_cli);
+        if fix_mode.is_some()
+            && jobs
+                .iter()
+                .any(|job| job.config.engine() != AnalysisEngine::Ast)
+        {
+            eprintln!(
+                "neolint: --fix and --fix-dry-run require the AST engine; legacy and compare are unsupported"
+            );
+            return 2;
+        }
+        return run_project_units(&jobs, format, show_tokens, god_mode_cli, fix_mode);
     }
 
     let mut config = if let Some(path) = config_path {
@@ -534,6 +560,13 @@ fn run() -> i32 {
         }
     }
 
+    if fix_mode.is_some() && config.engine() != AnalysisEngine::Ast {
+        eprintln!(
+            "neolint: --fix and --fix-dry-run require the AST engine; legacy and compare are unsupported"
+        );
+        return 2;
+    }
+
     let paths = match collect_input_paths(&input_args) {
         Ok(paths) => paths,
         Err(error) => {
@@ -541,6 +574,11 @@ fn run() -> i32 {
             return 2;
         }
     };
+
+    if fix_mode.is_some() && paths.iter().any(|path| path == "-") {
+        eprintln!("neolint: --fix and --fix-dry-run cannot be used with stdin ('-')");
+        return 2;
+    }
 
     if config.preprocess_enabled() {
         return run_units(
@@ -550,6 +588,7 @@ fn run() -> i32 {
             show_tokens,
             god_mode_cli,
             UnitPreparation::Preprocessed,
+            fix_mode,
         );
     }
 
@@ -564,6 +603,7 @@ fn run() -> i32 {
             show_tokens,
             god_mode_cli,
             UnitPreparation::Identity,
+            fix_mode,
         );
     }
 
@@ -763,6 +803,30 @@ struct UnitJob {
     config: LintConfig,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FixMode {
+    Apply,
+    DryRun,
+}
+
+/// One safe fix collected from one analysis unit.
+#[derive(Clone)]
+struct FixCandidate {
+    path: PathBuf,
+    snapshot: Arc<str>,
+    code: &'static str,
+    fix: neolint::Fix,
+}
+
+struct AnalysisOutcome {
+    results: Vec<FileResult>,
+    reports: Vec<CompareUnitReport>,
+    compare_units: usize,
+    analyzed_compare_units: usize,
+    input_failed: bool,
+    fix_candidates: Vec<FixCandidate>,
+}
+
 fn run_units(
     paths: &[String],
     config: &LintConfig,
@@ -770,6 +834,7 @@ fn run_units(
     show_tokens: bool,
     allow_god_mode: bool,
     preparation: UnitPreparation,
+    fix_mode: Option<FixMode>,
 ) -> i32 {
     let jobs = paths
         .iter()
@@ -789,6 +854,7 @@ fn run_units(
         show_tokens,
         allow_god_mode,
         Some(preparation),
+        fix_mode,
     )
 }
 
@@ -797,8 +863,9 @@ fn run_project_units(
     format: OutputFormat,
     show_tokens: bool,
     allow_god_mode: bool,
+    fix_mode: Option<FixMode>,
 ) -> i32 {
-    run_units_with_jobs(jobs, format, show_tokens, allow_god_mode, None)
+    run_units_with_jobs(jobs, format, show_tokens, allow_god_mode, None, fix_mode)
 }
 
 /// Analyze an ordered collection of isolated units, optionally with a different
@@ -809,12 +876,62 @@ fn run_units_with_jobs(
     show_tokens: bool,
     allow_god_mode: bool,
     forced_preparation: Option<UnitPreparation>,
+    fix_mode: Option<FixMode>,
 ) -> i32 {
+    let Some(fix_mode) = fix_mode else {
+        return match analyze_jobs(jobs, show_tokens, allow_god_mode, forced_preparation, false) {
+            Ok(outcome) => finish_outcome(outcome, format, show_tokens),
+            Err(code) => code,
+        };
+    };
+
+    let first = match analyze_jobs(jobs, show_tokens, allow_god_mode, forced_preparation, true) {
+        Ok(outcome) => outcome,
+        Err(code) => return code,
+    };
+    if first.input_failed {
+        return finish_outcome(first, format, show_tokens);
+    }
+
+    match fix_mode {
+        FixMode::DryRun => {
+            print_fix_preview(&first.fix_candidates);
+            finish_outcome(first, format, show_tokens)
+        }
+        FixMode::Apply => {
+            if first.fix_candidates.is_empty() {
+                eprintln!("neolint: no safe fixes found");
+                return finish_outcome(first, format, show_tokens);
+            }
+            let fix_failed = apply_fix_candidates(&first.fix_candidates);
+            // Always report diagnostics for the content that is now on disk.
+            let second =
+                match analyze_jobs(jobs, show_tokens, allow_god_mode, forced_preparation, false) {
+                    Ok(outcome) => outcome,
+                    Err(code) => return code,
+                };
+            let code = finish_outcome(second, format, show_tokens);
+            if fix_failed {
+                2
+            } else {
+                code
+            }
+        }
+    }
+}
+
+fn analyze_jobs(
+    jobs: &[UnitJob],
+    show_tokens: bool,
+    allow_god_mode: bool,
+    forced_preparation: Option<UnitPreparation>,
+    collect_fixes: bool,
+) -> Result<AnalysisOutcome, i32> {
     let mut run = match AnalysisRun::new() {
         Ok(run) => run,
         Err(error) => {
             eprintln!("neolint: cannot initialize analysis run: {error}");
-            return 2;
+            return Err(2);
         }
     };
     let mut unit_indexes = Vec::new();
@@ -889,7 +1006,7 @@ fn run_units_with_jobs(
         if unit.prepared_source().is_none() {
             let error = neolint::EngineAnalysisError::PreparedSourceRequired { unit: unit.id() };
             eprintln!("neolint: cannot analyze unit {index}: {error}");
-            return 2;
+            return Err(2);
         }
     }
 
@@ -903,6 +1020,7 @@ fn run_units_with_jobs(
     let mut analyzed_compare_units = 0usize;
     let mut results = Vec::new();
     let mut reports = Vec::new();
+    let mut fix_candidates = Vec::new();
 
     for (index, job_index) in unit_indexes {
         let job = &jobs[job_index];
@@ -962,6 +1080,29 @@ fn run_units_with_jobs(
                         continue;
                     }
                 };
+            if collect_fixes && engine == AnalysisEngine::Ast {
+                for fix in diagnostic.fixes() {
+                    if fix.safety != neolint::FixSafety::Safe || fix.edits.is_empty() {
+                        continue;
+                    }
+                    let source = fix.edits[0].source;
+                    if fix.edits.iter().any(|edit| edit.source != source) {
+                        continue;
+                    }
+                    let Some(file) = unit.manager().file(source) else {
+                        continue;
+                    };
+                    let Some(path) = file.canonical_path() else {
+                        continue;
+                    };
+                    fix_candidates.push(FixCandidate {
+                        path: path.clone(),
+                        snapshot: Arc::clone(file.shared_text()),
+                        code: diagnostic.diagnostic().code,
+                        fix: fix.clone(),
+                    });
+                }
+            }
             let output = OutputDiagnostic {
                 diagnostic: diagnostic.diagnostic().clone(),
                 related,
@@ -1063,32 +1204,283 @@ fn run_units_with_jobs(
             });
         }
     }
+
+    Ok(AnalysisOutcome {
+        results,
+        reports,
+        compare_units,
+        analyzed_compare_units,
+        input_failed,
+        fix_candidates,
+    })
+}
+
+fn finish_outcome(outcome: AnalysisOutcome, format: OutputFormat, show_tokens: bool) -> i32 {
     match format {
-        OutputFormat::Human => print_human(&results, show_tokens),
-        OutputFormat::Json => print_json(&results),
+        OutputFormat::Human => print_human(&outcome.results, show_tokens),
+        OutputFormat::Json => print_json(&outcome.results),
     }
 
-    let all_matched = !input_failed
-        && analyzed_compare_units == compare_units
-        && reports.len() == compare_units
-        && reports.iter().all(|item| item.report.is_parity());
-    if compare_units > 0 {
-        print_compare_report(&reports, format, all_matched);
+    let all_matched = !outcome.input_failed
+        && outcome.analyzed_compare_units == outcome.compare_units
+        && outcome.reports.len() == outcome.compare_units
+        && outcome.reports.iter().all(|item| item.report.is_parity());
+    if outcome.compare_units > 0 {
+        print_compare_report(&outcome.reports, format, all_matched);
     }
 
-    let has_errors = results
+    let has_errors = outcome
+        .results
         .iter()
         .flat_map(|result| &result.diagnostics)
         .any(|item| item.diagnostic.severity == Severity::Error);
-    if input_failed {
+    if outcome.input_failed {
         2
-    } else if compare_units > 0 && !all_matched {
+    } else if outcome.compare_units > 0 && !all_matched {
         3
     } else if has_errors {
         1
     } else {
         0
     }
+}
+
+/// Print a dry-run plan without touching the filesystem.
+fn print_fix_preview(candidates: &[FixCandidate]) {
+    let mut seen: Vec<&FixCandidate> = Vec::new();
+    for candidate in candidates {
+        if seen
+            .iter()
+            .any(|existing| existing.path == candidate.path && existing.fix == candidate.fix)
+        {
+            continue;
+        }
+        seen.push(candidate);
+        eprintln!(
+            "neolint: fix preview: {} [{}] {}",
+            candidate.path.display(),
+            candidate.code,
+            candidate.fix.title
+        );
+        for edit in &candidate.fix.edits {
+            let original = candidate
+                .snapshot
+                .get(edit.span.start..edit.span.end)
+                .unwrap_or("");
+            if edit.span.start == edit.span.end {
+                eprintln!(
+                    "  insert at {}:{}: {:?}",
+                    edit.span.line, edit.span.column, edit.replacement
+                );
+            } else {
+                eprintln!(
+                    "  replace {}:{}-{}:{}: {:?} -> {:?}",
+                    edit.span.line,
+                    edit.span.column,
+                    edit.span.end_line,
+                    edit.span.end_column,
+                    original,
+                    edit.replacement
+                );
+            }
+        }
+    }
+    if seen.is_empty() {
+        eprintln!("neolint: no safe fixes found");
+    }
+}
+
+/// Validate, apply and atomically write every per-file fix package.
+///
+/// Returns `true` when at least one file could not be fixed (stale input,
+/// conflict, read/write error). A failed file is never partially written.
+fn apply_fix_candidates(candidates: &[FixCandidate]) -> bool {
+    use std::collections::BTreeMap;
+
+    let mut groups: BTreeMap<PathBuf, Vec<&FixCandidate>> = BTreeMap::new();
+    for candidate in candidates {
+        groups
+            .entry(candidate.path.clone())
+            .or_default()
+            .push(candidate);
+    }
+
+    let mut failed = false;
+    for (path, group) in groups {
+        let snapshot = &group[0].snapshot;
+        if group
+            .iter()
+            .any(|candidate| candidate.snapshot != *snapshot)
+        {
+            eprintln!(
+                "neolint: refusing to fix '{}': analysis snapshots disagree",
+                path.display()
+            );
+            failed = true;
+            continue;
+        }
+
+        // Merge byte-identical proposals from several analysis units; reject
+        // everything else for this file as one all-or-nothing package.
+        let mut unique_fixes: Vec<&neolint::Fix> = Vec::new();
+        for candidate in &group {
+            if !unique_fixes
+                .iter()
+                .any(|existing| same_fix_proposal(existing, &candidate.fix))
+            {
+                unique_fixes.push(&candidate.fix);
+            }
+        }
+        // Only complete proposals are deduplicated. Do not silently remove a
+        // shared edit from two different fixes: the combined package must be
+        // validated as-is and rejected if those proposals conflict.
+        let edits: Vec<(neolint::Span, &str)> = unique_fixes
+            .iter()
+            .flat_map(|fix| {
+                fix.edits
+                    .iter()
+                    .map(|edit| (edit.span, edit.replacement.as_str()))
+            })
+            .collect();
+
+        match apply_file_plan(&path, snapshot, &edits) {
+            Ok(()) => {}
+            Err(error) => {
+                eprintln!("neolint: refusing to fix '{}': {error}", path.display());
+                failed = true;
+                continue;
+            }
+        }
+        eprintln!(
+            "neolint: fixed {} ({} fixes, {} edits)",
+            path.display(),
+            unique_fixes.len(),
+            edits.len()
+        );
+    }
+    failed
+}
+
+/// Two proposals are duplicates only when their complete edit groups, title
+/// and safety classification match. Source IDs are deliberately ignored here:
+/// the same physical include can receive different unit-local IDs in separate
+/// root analyses, while the path grouping above already proves file identity.
+fn same_fix_proposal(left: &neolint::Fix, right: &neolint::Fix) -> bool {
+    if left.title != right.title
+        || left.safety != right.safety
+        || left.edits.len() != right.edits.len()
+    {
+        return false;
+    }
+    let mut left_edits: Vec<_> = left
+        .edits
+        .iter()
+        .map(|edit| (edit.span.start, edit.span.end, edit.replacement.as_str()))
+        .collect();
+    let mut right_edits: Vec<_> = right
+        .edits
+        .iter()
+        .map(|edit| (edit.span.start, edit.span.end, edit.replacement.as_str()))
+        .collect();
+    left_edits.sort_unstable();
+    right_edits.sort_unstable();
+    left_edits == right_edits
+}
+
+/// Validate and atomically replace one file from one analysis snapshot.
+fn apply_file_plan(
+    path: &Path,
+    snapshot: &str,
+    edits: &[(neolint::Span, &str)],
+) -> Result<(), String> {
+    let updated = neolint::fix::apply_edits(snapshot, edits)
+        .map_err(|error| format!("edit conflict ({error:?})"))?;
+    let current = fs::read(path).map_err(|error| format!("cannot re-read input: {error}"))?;
+    if current != snapshot.as_bytes() {
+        return Err("input changed after analysis (stale snapshot)".to_owned());
+    }
+    write_atomically(path, snapshot.as_bytes(), updated.as_bytes()).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            "input changed after analysis (stale snapshot)".to_owned()
+        } else {
+            format!("cannot write: {error}")
+        }
+    })
+}
+
+/// Exclusively create a new temporary file. Exclusive creation at the OS
+/// level ensures a pre-existing symlink or file is never followed.
+fn create_new_temporary_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Source contents are private until the atomic rename completes.
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Create a short, collision-resistant same-directory temporary path.
+fn create_temporary_file(parent: &Path) -> std::io::Result<(PathBuf, fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    for _ in 0..128 {
+        let temporary = parent.join(format!(
+            ".neolint-fix-{}-{}.tmp",
+            process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match create_new_temporary_file(&temporary) {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique NeoLint temporary file after 128 attempts",
+    ))
+}
+
+/// Replace a file through an exclusively-created same-directory temporary
+/// file and rename. Metadata failures are fatal rather than silently dropping
+/// permission preservation.
+fn write_atomically(path: &Path, expected_snapshot: &[u8], contents: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let permissions = fs::metadata(path)?.permissions();
+    let (temporary, mut file) = create_temporary_file(parent)?;
+    let write_result = (|| {
+        file.write_all(contents)?;
+        file.set_permissions(permissions.clone())?;
+        file.sync_all()
+    })();
+    drop(file);
+
+    // Recheck after the temporary file is fully staged, immediately before
+    // replacement, so edits made while we were writing the temp are refused.
+    let result = write_result.and_then(|()| {
+        if fs::metadata(path)?.permissions() != permissions {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "input permissions changed after analysis",
+            ));
+        }
+        let current = fs::read(path)?;
+        if current != expected_snapshot {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "input changed after analysis (stale snapshot)",
+            ));
+        }
+        fs::rename(&temporary, path)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 /// Add one unit using the selected preparation path.
@@ -1750,5 +2142,163 @@ mod tests {
         let error = collect_input_paths(&[root.to_string_lossy().into_owned()]).unwrap_err();
         assert!(error.contains("no input files found"));
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod fix_apply_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_file(contents: &str) -> PathBuf {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("neolint-fix-apply-{}-{id}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("script.lsl");
+        fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn point(offset: usize) -> neolint::Span {
+        neolint::Span {
+            start: offset,
+            end: offset,
+            line: 1,
+            column: offset + 1,
+            end_line: 1,
+            end_column: offset + 1,
+        }
+    }
+
+    fn source_id(name: &str) -> neolint::SourceId {
+        let mut run = AnalysisRun::new().unwrap();
+        let index = run.add_prepared_text(name, "integer value = 0;").unwrap();
+        run.unit(index).unwrap().root().unwrap()
+    }
+
+    #[test]
+    fn apply_file_plan_preserves_bom_and_crlf() {
+        let contents = "\u{feff}if (value = 1) {\r\n}\r\n";
+        let path = temp_file(contents);
+        let start = contents.find("value").unwrap();
+        let end = contents.find(')').unwrap();
+        apply_file_plan(&path, contents, &[(point(start), "("), (point(end), ")")]).unwrap();
+        let updated = fs::read_to_string(&path).unwrap();
+        assert_eq!(updated, "\u{feff}if ((value = 1)) {\r\n}\r\n");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn apply_file_plan_rejects_stale_snapshot_without_writing() {
+        let path = temp_file("new contents");
+        let error = apply_file_plan(&path, "old contents", &[(point(0), "x")]).unwrap_err();
+        assert!(error.contains("stale snapshot"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new contents");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn apply_file_plan_rejects_conflicts_without_writing() {
+        let contents = "abcdef";
+        let path = temp_file(contents);
+        let range = |start: usize, end: usize| neolint::Span {
+            start,
+            end,
+            line: 1,
+            column: start + 1,
+            end_line: 1,
+            end_column: end + 1,
+        };
+        let error = apply_file_plan(&path, contents, &[(range(1, 4), "x"), (range(3, 5), "y")])
+            .unwrap_err();
+        assert!(error.contains("conflict"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn fix_proposals_are_deduplicated_only_when_the_complete_edit_groups_match() {
+        let source_a = source_id("first.lsl");
+        let source_b = source_id("second.lsl");
+        let make_fix = |source, edits: Vec<(usize, &str)>| neolint::Fix {
+            title: "Mark assignment as intentional".to_owned(),
+            safety: neolint::FixSafety::Safe,
+            edits: edits
+                .into_iter()
+                .map(|(offset, replacement)| neolint::FixEdit {
+                    source,
+                    span: point(offset),
+                    replacement: replacement.to_owned(),
+                })
+                .collect(),
+        };
+        let first = make_fix(source_a, vec![(3, "("), (8, ")")]);
+        let same_include_fix = make_fix(source_b, vec![(8, ")"), (3, "(")]);
+        let partial_overlap = make_fix(source_b, vec![(3, "("), (12, ")")]);
+        assert!(same_fix_proposal(&first, &same_include_fix));
+        assert!(!same_fix_proposal(&first, &partial_overlap));
+
+        let mut combined = Vec::new();
+        for fix in [&first, &partial_overlap] {
+            combined.extend(
+                fix.edits
+                    .iter()
+                    .map(|edit| (edit.span, edit.replacement.as_str())),
+            );
+        }
+        assert_eq!(
+            neolint::apply_edits("abcdefghijklmnop", &combined),
+            Err(neolint::EditValidationError::Conflict),
+            "the shared insertion must not be silently deduplicated from distinct fixes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusive_temp_creation_does_not_follow_a_preexisting_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let path = temp_file("original contents");
+        let directory = path.parent().unwrap();
+        let target = directory.join("victim");
+        let link = directory.join("candidate.tmp");
+        fs::write(&target, "do not overwrite").unwrap();
+        symlink(&target, &link).unwrap();
+
+        let error = create_new_temporary_file(&link).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "do not overwrite");
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn atomic_writer_rechecks_snapshot_after_staging() {
+        let path = temp_file("new contents");
+        let error = write_atomically(&path, b"old contents", b"fixed contents").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&path).unwrap(), b"new contents");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn atomic_writer_uses_a_short_temp_name_independent_of_source_name() {
+        let directory = std::env::temp_dir().join(format!(
+            "neolint-fix-long-name-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let long_name = format!("{}.lsl", "a".repeat(240));
+        let path = directory.join(long_name);
+        fs::write(&path, "before").unwrap();
+
+        write_atomically(&path, b"before", b"after").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"after");
+
+        fs::remove_dir_all(directory).unwrap();
     }
 }

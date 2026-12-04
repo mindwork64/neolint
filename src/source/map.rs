@@ -329,6 +329,24 @@ pub struct SourceMap {
     origins: Vec<SourceOrigin>,
 }
 
+/// A one-to-one byte copy from a real source file: direct root text or
+/// included file text. Macro expansions, generated text and origins with a
+/// parent/definition chain are never editable.
+fn origin_is_direct_copy(origin: &SourceOrigin) -> bool {
+    match origin.kind {
+        OriginKind::Direct => {
+            origin.parent.is_none() && origin.invocation.is_none() && origin.definition.is_none()
+        }
+        OriginKind::Include => origin.parent.is_none() && origin.definition.is_none(),
+        OriginKind::MacroDefinition
+        | OriginKind::MacroInvocation
+        | OriginKind::MacroArgument
+        | OriginKind::TokenPaste
+        | OriginKind::Stringify
+        | OriginKind::Generated => false,
+    }
+}
+
 impl SourceMap {
     /// Unit that owns this map.
     pub fn unit(&self) -> AnalysisUnitId {
@@ -354,20 +372,16 @@ impl SourceMap {
     }
 
     /// Resolve a prepared range only when it maps one-to-one to contiguous
-    /// bytes copied directly from the requested source file. Macro expansions,
-    /// includes, generated text and ranges crossing removed source gaps return
-    /// `Ok(None)`. This is intended for editor edits that must not guess.
-    #[cfg(feature = "lsp")]
+    /// bytes copied directly from exactly one source file. Macro expansions,
+    /// includes, generated text, mixed-source ranges and ranges crossing removed
+    /// source gaps return `Ok(None)`. This is intended for edits that must not
+    /// guess.
     pub(crate) fn resolve_direct_span(
         &self,
         prepared: PreparedSpan,
-        source: SourceId,
     ) -> Result<Option<SourceSpan>, SpanError> {
         if prepared.unit != self.unit {
             return Err(SpanError::ForeignPreparedSource);
-        }
-        if source.unit() != self.unit {
-            return Err(SpanError::ForeignAnalysisUnit);
         }
         if prepared.start > prepared.end {
             return Err(SpanError::InvertedRange);
@@ -388,6 +402,7 @@ impl SourceMap {
             .segments
             .partition_point(|segment| segment.prepared.end <= prepared.start);
         let mut cursor = prepared.start;
+        let mut mapped_source = None;
         let mut mapped_start = None;
         let mut mapped_end = 0usize;
 
@@ -405,13 +420,16 @@ impl SourceMap {
             }
 
             let origin = self.origin(segment.origin)?;
-            if origin.kind != OriginKind::Direct
-                || origin.span.source() != source
-                || origin.parent.is_some()
-                || origin.invocation.is_some()
-                || origin.definition.is_some()
-            {
+            if !origin_is_direct_copy(origin) {
                 return Ok(None);
+            }
+            let source = origin.span.source();
+            if let Some(expected) = mapped_source {
+                if expected != source {
+                    return Ok(None);
+                }
+            } else {
+                mapped_source = Some(source);
             }
             let prepared_len = segment.prepared.end - segment.prepared.start;
             let source_len = origin.span.end() - origin.span.start();
@@ -442,12 +460,79 @@ impl SourceMap {
         if cursor != prepared.end {
             return Ok(None);
         }
-        let Some(start) = mapped_start else {
+        let (Some(source), Some(start)) = (mapped_source, mapped_start) else {
             return Ok(None);
         };
         let span = SourceSpan::new(source, start, mapped_end);
         self.validate_span_owned(span)?;
         Ok(Some(span))
+    }
+
+    /// Resolve a zero-width insertion point only when it lies strictly inside a
+    /// single direct, one-to-one source segment. Boundaries between segments are
+    /// ambiguous and return `Ok(None)`.
+    pub(crate) fn resolve_direct_point(
+        &self,
+        prepared: PreparedSpan,
+        expected_source: Option<SourceId>,
+    ) -> Result<Option<SourceSpan>, SpanError> {
+        if prepared.unit != self.unit {
+            return Err(SpanError::ForeignPreparedSource);
+        }
+        if prepared.start != prepared.end {
+            return Ok(None);
+        }
+        if prepared.start > self.prepared_text.len() {
+            return Err(SpanError::OutOfBounds);
+        }
+        if !self.prepared_text.is_char_boundary(prepared.start) {
+            return Err(SpanError::NotCharBoundary);
+        }
+        let point = prepared.start;
+        let mut found: Option<SourceSpan> = None;
+        for segment in &self.segments {
+            if segment.prepared.start > point {
+                break;
+            }
+            let inside = segment.prepared.start < point && point < segment.prepared.end;
+            let at_boundary = point == segment.prepared.start || point == segment.prepared.end;
+            if !inside && !(at_boundary && expected_source.is_some()) {
+                continue;
+            }
+            let origin = self.origin(segment.origin)?;
+            if !origin_is_direct_copy(origin) {
+                continue;
+            }
+            let prepared_len = segment.prepared.end - segment.prepared.start;
+            let source_len = origin.span.end() - origin.span.start();
+            if prepared_len != source_len {
+                continue;
+            }
+            let source = origin.span.source();
+            if expected_source.is_some_and(|expected| expected != source) {
+                continue;
+            }
+            let offset = if point == segment.prepared.start {
+                origin.span.start()
+            } else if point == segment.prepared.end {
+                origin.span.end()
+            } else {
+                origin.span.start() + (point - segment.prepared.start)
+            };
+            let file = self.file(source).ok_or(SpanError::UnknownSourceId)?;
+            if offset > file.len() || !file.text().is_char_boundary(offset) {
+                return Ok(None);
+            }
+            let candidate = SourceSpan::new(source, offset, offset);
+            if let Some(existing) = found {
+                if existing != candidate {
+                    return Ok(None);
+                }
+            } else {
+                found = Some(candidate);
+            }
+        }
+        Ok(found)
     }
 
     /// Resolve a prepared range to original locations.
@@ -1243,18 +1328,97 @@ mod tests {
         assert_eq!(map.resolve_span(point).unwrap().primary(), map.eof_anchor());
     }
 
-    #[cfg(feature = "lsp")]
     #[test]
     fn resolve_direct_span_accepts_only_contiguous_one_to_one_root_text() {
         let (map, root, unit) = identity("if (value = 1) {}", 0);
         let prepared = PreparedSpan::new(unit, 4, 13);
         assert_eq!(
-            map.resolve_direct_span(prepared, root).unwrap(),
+            map.resolve_direct_span(prepared).unwrap(),
             Some(map.source_span(root, 4, 13).unwrap())
         );
     }
 
-    #[cfg(feature = "lsp")]
+    #[test]
+    fn resolve_direct_point_accepts_only_interior_direct_boundaries() {
+        let (map, root, unit) = identity("if (value = 1) {}", 0);
+        assert_eq!(
+            map.resolve_direct_point(PreparedSpan::new(unit, 4, 4), None)
+                .unwrap(),
+            Some(map.source_span(root, 4, 4).unwrap())
+        );
+        assert_eq!(
+            map.resolve_direct_point(PreparedSpan::new(unit, 0, 0), None)
+                .unwrap(),
+            None,
+            "segment boundaries are ambiguous insertion points"
+        );
+        assert_eq!(
+            map.resolve_direct_point(PreparedSpan::new(unit, 17, 17), None)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_direct_point_rejects_non_direct_segments() {
+        let text = Arc::<str>::from("abcdefgh");
+        let (unit, root, files) = fixture("abcdefgh", 0);
+        let mut builder = SourceMapBuilder::new(unit, Arc::clone(&text), files).unwrap();
+        let direct = builder
+            .push_origin(
+                OriginKind::Direct,
+                builder.source_span(root, 0, 2).unwrap(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let macro_definition = builder
+            .push_origin(
+                OriginKind::MacroDefinition,
+                builder.source_span(root, 2, 6).unwrap(),
+                Some(builder.source_span(root, 0, 0).unwrap()),
+                Some(builder.source_span(root, 2, 6).unwrap()),
+                None,
+                Some("macro body"),
+            )
+            .unwrap();
+        let generated = builder
+            .push_origin(
+                OriginKind::Generated,
+                builder.source_span(root, 6, 8).unwrap(),
+                None,
+                None,
+                None,
+                Some("generated text"),
+            )
+            .unwrap();
+        builder
+            .push_segment(PreparedSpan::new(unit, 0, 2), direct)
+            .unwrap();
+        builder
+            .push_segment(PreparedSpan::new(unit, 2, 6), macro_definition)
+            .unwrap();
+        builder
+            .push_segment(PreparedSpan::new(unit, 6, 8), generated)
+            .unwrap();
+        builder
+            .set_eof_anchor(builder.source_span(root, 8, 8).unwrap())
+            .unwrap();
+        let map = builder.build().unwrap();
+        assert_eq!(
+            map.resolve_direct_point(PreparedSpan::new(unit, 3, 3), None)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            map.resolve_direct_point(PreparedSpan::new(unit, 7, 7), None)
+                .unwrap(),
+            None
+        );
+    }
+
     #[test]
     fn resolve_direct_span_rejects_non_direct_and_gapped_ranges() {
         let text = Arc::<str>::from("abcdefgh");
@@ -1273,9 +1437,9 @@ mod tests {
         let macro_definition = builder
             .push_origin(
                 OriginKind::MacroDefinition,
-                builder.source_span(root, 2, 4).unwrap(),
+                builder.source_span(root, 2, 6).unwrap(),
                 Some(builder.source_span(root, 0, 0).unwrap()),
-                Some(builder.source_span(root, 2, 4).unwrap()),
+                Some(builder.source_span(root, 2, 6).unwrap()),
                 None,
                 Some("macro body"),
             )
@@ -1318,20 +1482,32 @@ mod tests {
         let map = builder.build().unwrap();
 
         assert_eq!(
-            map.resolve_direct_span(PreparedSpan::new(unit, 0, 2), root)
+            map.resolve_direct_span(PreparedSpan::new(unit, 0, 2))
                 .unwrap(),
             Some(map.source_span(root, 0, 2).unwrap())
         );
         assert!(map
-            .resolve_direct_span(PreparedSpan::new(unit, 0, 4), root)
+            .resolve_direct_span(PreparedSpan::new(unit, 0, 4))
             .unwrap()
             .is_none());
-        for (start, end) in [(2, 4), (4, 6), (6, 8)] {
+        for (start, end) in [(2, 4), (6, 8)] {
             assert!(map
-                .resolve_direct_span(PreparedSpan::new(unit, start, end), root)
+                .resolve_direct_span(PreparedSpan::new(unit, start, end))
                 .unwrap()
                 .is_none());
         }
+        // Included text that is a byte-identical copy of a real included file
+        // is editable; the include invocation is provenance, not ambiguity.
+        assert_eq!(
+            map.resolve_direct_span(PreparedSpan::new(unit, 4, 6))
+                .unwrap(),
+            Some(map.source_span(root, 4, 6).unwrap())
+        );
+        assert_eq!(
+            map.resolve_direct_point(PreparedSpan::new(unit, 5, 5), None)
+                .unwrap(),
+            Some(map.source_span(root, 5, 5).unwrap())
+        );
 
         // Both pieces are direct one-to-one mappings, but a removed source
         // directive separates them in the root buffer. Do not span the gap.
@@ -1369,7 +1545,7 @@ mod tests {
             .unwrap();
         let gap_map = gap_builder.build().unwrap();
         assert!(gap_map
-            .resolve_direct_span(PreparedSpan::new(gap_unit, 0, 4), gap_root)
+            .resolve_direct_span(PreparedSpan::new(gap_unit, 0, 4))
             .unwrap()
             .is_none());
 
@@ -1396,7 +1572,7 @@ mod tests {
             .unwrap();
         let mismatch_map = mismatch_builder.build().unwrap();
         assert!(mismatch_map
-            .resolve_direct_span(PreparedSpan::new(mismatch_unit, 0, 4), mismatch_root)
+            .resolve_direct_span(PreparedSpan::new(mismatch_unit, 0, 4))
             .unwrap()
             .is_none());
     }

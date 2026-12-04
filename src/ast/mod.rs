@@ -18,6 +18,6 @@ pub use types::{
     AssignmentOperator, BinaryOperator, IncrementOperator, Type, TypeKind, UnaryOperator,
 };
 
-pub(crate) use parser::{
-    parse_ast_with_options_cancellable, parse_ast_with_options_cancellable_reusing,
-};
+#[cfg(feature = "lsp")]
+pub(crate) use parser::parse_ast_with_options_cancellable;
+pub(crate) use parser::parse_ast_with_options_cancellable_reusing;

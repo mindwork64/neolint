@@ -26,6 +26,32 @@ pub struct Span {
     pub end_column: usize,
 }
 
+impl Span {
+    /// Zero-width span at this span's start.
+    pub fn start_point(self) -> Self {
+        Self {
+            start: self.start,
+            end: self.start,
+            line: self.line,
+            column: self.column,
+            end_line: self.line,
+            end_column: self.column,
+        }
+    }
+
+    /// Zero-width span at this span's end.
+    pub fn end_point(self) -> Self {
+        Self {
+            start: self.end,
+            end: self.end,
+            line: self.end_line,
+            column: self.end_column,
+            end_line: self.end_line,
+            end_column: self.end_column,
+        }
+    }
+}
+
 /// Diagnostic severity used by configuration and CLI exit-code decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {

@@ -2690,26 +2690,34 @@ fn code_action_marks_sem041_assignment_as_intentional_without_changing_operator(
     let document_edit = &action["edit"]["documentChanges"][0];
     assert_eq!(document_edit["textDocument"]["uri"], root_uri);
     assert_eq!(document_edit["textDocument"]["version"], 1);
-    let edit = &document_edit["edits"][0];
     let expression_start = source.find("value = 1").unwrap();
     let expression_end = expression_start + "value = 1".len();
-    assert_eq!(edit["newText"], "(value = 1)");
+    let edits = document_edit["edits"]
+        .as_array()
+        .expect("versioned edit array");
+    assert_eq!(edits.len(), 2, "{document_edit:#?}");
+    let start_edit = &edits[0];
+    let end_edit = &edits[1];
+    assert_eq!(start_edit["newText"], "(");
     assert_eq!(
-        edit["range"]["start"]["line"],
+        start_edit["range"]["start"]["line"],
         position_of(source, expression_start).0
     );
     assert_eq!(
-        edit["range"]["start"]["character"],
+        start_edit["range"]["start"]["character"],
         position_of(source, expression_start).1
     );
+    assert_eq!(start_edit["range"]["end"], start_edit["range"]["start"]);
+    assert_eq!(end_edit["newText"], ")");
     assert_eq!(
-        edit["range"]["end"]["line"],
+        end_edit["range"]["start"]["line"],
         position_of(source, expression_end).0
     );
     assert_eq!(
-        edit["range"]["end"]["character"],
+        end_edit["range"]["start"]["character"],
         position_of(source, expression_end).1
     );
+    assert_eq!(end_edit["range"]["end"], end_edit["range"]["start"]);
 
     let updated = format!(
         "{}({}){}",
@@ -2842,7 +2850,7 @@ fn code_action_is_not_offered_for_macro_expanded_sem041_expression() {
 }
 
 #[test]
-fn code_action_uses_changes_for_clients_without_document_changes_support() {
+fn code_action_is_not_offered_without_versioned_document_changes_support() {
     let workspace = unique_workspace("neolint-lsp-sem041-code-action-legacy-edit");
     let source = concat!(
         "integer value = 0;\n",
@@ -2893,16 +2901,14 @@ fn code_action_uses_changes_for_clients_without_document_changes_support() {
         }
     }));
     let response = client.receive_until(|message| message.get("id") == Some(&json!(52)));
-    let actions = response
-        .iter()
-        .find(|message| message.get("id") == Some(&json!(52)))
-        .unwrap()["result"]
-        .as_array()
-        .unwrap();
-    assert_eq!(actions.len(), 1);
-    let edit = &actions[0]["edit"];
-    assert!(edit["documentChanges"].is_null());
-    assert_eq!(edit["changes"][&root_uri][0]["newText"], "(value = 1)");
+    assert_eq!(
+        response
+            .iter()
+            .find(|message| message.get("id") == Some(&json!(52)))
+            .unwrap()["result"],
+        json!([]),
+        "a client without versioned documentChanges must not receive an unversioned action"
+    );
 
     client.shutdown();
     fs::remove_dir_all(workspace).unwrap();
@@ -3481,5 +3487,384 @@ fn incremental_ast_reuse_matches_full_analysis_over_the_real_server() {
     }
     incremental.shutdown();
     full.shutdown();
+    fs::remove_dir_all(workspace).unwrap();
+}
+
+#[test]
+fn code_action_returns_each_independent_safe_fix_separately() {
+    let workspace = unique_workspace("neolint-lsp-multiple-fixes");
+    let source = concat!(
+        "integer first = 0;\n",
+        "integer second = 0;\n",
+        "default { state_entry() { if (first = 1) { first = 2; } if (second = 3) { second = 4; } } }\n",
+    );
+    let root_path = workspace.join("main.lsl");
+    fs::write(&root_path, source).unwrap();
+    let root_uri = url::Url::from_file_path(&root_path).unwrap().to_string();
+    let workspace_uri = url::Url::from_directory_path(&workspace)
+        .unwrap()
+        .to_string();
+    let mut client = LspClient::new(&workspace_uri);
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": root_uri,
+                "languageId": "lsl",
+                "version": 1,
+                "text": source
+            }
+        }
+    }));
+    let opened = client.receive_until(|message| is_publish(message, &root_uri, Some(1)));
+    let published = opened
+        .iter()
+        .find(|message| is_publish(message, &root_uri, Some(1)))
+        .unwrap();
+    let diagnostics: Vec<_> = published["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|diagnostic| diagnostic["code"] == "SEM041")
+        .cloned()
+        .collect();
+    assert_eq!(diagnostics.len(), 2);
+
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": 70,
+        "method": "textDocument/codeAction",
+        "params": {
+            "textDocument": { "uri": root_uri },
+            "range": diagnostics[0]["range"],
+            "context": { "diagnostics": diagnostics, "only": ["quickfix"] }
+        }
+    }));
+    let response = client.receive_until(|message| message.get("id") == Some(&json!(70)));
+    let actions = response
+        .iter()
+        .find(|message| message.get("id") == Some(&json!(70)))
+        .unwrap()["result"]
+        .as_array()
+        .expect("code action array");
+    assert_eq!(actions.len(), 2, "{actions:#?}");
+    for action in actions {
+        assert_eq!(action["title"], "Mark assignment as intentional");
+        let document_edit = &action["edit"]["documentChanges"][0];
+        assert_eq!(document_edit["textDocument"]["version"], 1);
+        assert_eq!(document_edit["edits"].as_array().unwrap().len(), 2);
+    }
+    client.shutdown();
+    fs::remove_dir_all(workspace).unwrap();
+}
+
+#[test]
+fn code_action_rejects_stale_or_unrelated_diagnostics() {
+    let workspace = unique_workspace("neolint-lsp-stale-fix");
+    let source = concat!(
+        "integer value = 0;\n",
+        "default { state_entry() { if (value = 1) { value = 2; } } }\n",
+    );
+    let root_path = workspace.join("main.lsl");
+    fs::write(&root_path, source).unwrap();
+    let root_uri = url::Url::from_file_path(&root_path).unwrap().to_string();
+    let workspace_uri = url::Url::from_directory_path(&workspace)
+        .unwrap()
+        .to_string();
+    let mut client = LspClient::new(&workspace_uri);
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": root_uri,
+                "languageId": "lsl",
+                "version": 1,
+                "text": source
+            }
+        }
+    }));
+    let opened = client.receive_until(|message| is_publish(message, &root_uri, Some(1)));
+    let published = opened
+        .iter()
+        .find(|message| is_publish(message, &root_uri, Some(1)))
+        .unwrap();
+    let stale_diagnostic = published["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|diagnostic| diagnostic["code"] == "SEM041")
+        .unwrap()
+        .clone();
+
+    // A forged message must not activate the published fix.
+    let mut forged = stale_diagnostic.clone();
+    forged["message"] = json!("forged diagnostic");
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": 71,
+        "method": "textDocument/codeAction",
+        "params": {
+            "textDocument": { "uri": root_uri },
+            "range": forged["range"],
+            "context": { "diagnostics": [forged], "only": ["quickfix"] }
+        }
+    }));
+    let forged_response = client.receive_until(|message| message.get("id") == Some(&json!(71)));
+    assert_eq!(
+        forged_response
+            .iter()
+            .find(|message| message.get("id") == Some(&json!(71)))
+            .unwrap()["result"],
+        json!([])
+    );
+
+    // A newer document revision invalidates the old anchored fix.
+    let updated = source.replace("if (value = 1)", "if ((value = 1))");
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": root_uri, "version": 2 },
+            "contentChanges": [{ "text": updated }]
+        }
+    }));
+    client.receive_until(|message| is_publish(message, &root_uri, Some(2)));
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": 72,
+        "method": "textDocument/codeAction",
+        "params": {
+            "textDocument": { "uri": root_uri },
+            "range": stale_diagnostic["range"],
+            "context": { "diagnostics": [stale_diagnostic], "only": ["quickfix"] }
+        }
+    }));
+    let stale_response = client.receive_until(|message| message.get("id") == Some(&json!(72)));
+    assert_eq!(
+        stale_response
+            .iter()
+            .find(|message| message.get("id") == Some(&json!(72)))
+            .unwrap()["result"],
+        json!([])
+    );
+    client.shutdown();
+    fs::remove_dir_all(workspace).unwrap();
+}
+
+#[test]
+fn code_action_uses_utf16_ranges_for_unicode_crlf_source() {
+    let workspace = unique_workspace("neolint-lsp-unicode-fix");
+    let source = "string label = \"caf\u{e9}\";\r\ninteger value = 0;\r\ndefault { state_entry() { if (value = 1) { llOwnerSay(label); } } }\r\n";
+    let root_path = workspace.join("main.lsl");
+    fs::write(&root_path, source).unwrap();
+    let root_uri = url::Url::from_file_path(&root_path).unwrap().to_string();
+    let workspace_uri = url::Url::from_directory_path(&workspace)
+        .unwrap()
+        .to_string();
+    let mut client = LspClient::new(&workspace_uri);
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": root_uri,
+                "languageId": "lsl",
+                "version": 1,
+                "text": source
+            }
+        }
+    }));
+    let opened = client.receive_until(|message| is_publish(message, &root_uri, Some(1)));
+    let published = opened
+        .iter()
+        .find(|message| is_publish(message, &root_uri, Some(1)))
+        .unwrap();
+    let diagnostic = published["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|diagnostic| diagnostic["code"] == "SEM041")
+        .unwrap()
+        .clone();
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": 73,
+        "method": "textDocument/codeAction",
+        "params": {
+            "textDocument": { "uri": root_uri },
+            "range": diagnostic["range"],
+            "context": { "diagnostics": [diagnostic], "only": ["quickfix"] }
+        }
+    }));
+    let response = client.receive_until(|message| message.get("id") == Some(&json!(73)));
+    let actions = response
+        .iter()
+        .find(|message| message.get("id") == Some(&json!(73)))
+        .unwrap()["result"]
+        .as_array()
+        .unwrap();
+    assert_eq!(actions.len(), 1);
+    let edits = actions[0]["edit"]["documentChanges"][0]["edits"]
+        .as_array()
+        .unwrap();
+    let expression_start = source.find("value = 1").unwrap();
+    let expression_end = expression_start + "value = 1".len();
+    assert_eq!(
+        edits[0]["range"]["start"],
+        json!({
+            "line": position_of(source, expression_start).0,
+            "character": position_of(source, expression_start).1
+        })
+    );
+    assert_eq!(
+        edits[1]["range"]["start"],
+        json!({
+            "line": position_of(source, expression_end).0,
+            "character": position_of(source, expression_end).1
+        })
+    );
+    client.shutdown();
+    fs::remove_dir_all(workspace).unwrap();
+}
+
+#[test]
+fn code_action_is_available_for_an_open_include_document_and_invalidated_on_change() {
+    let workspace = unique_workspace("neolint-lsp-include-code-action");
+    let include_path = workspace.join("shared.inc");
+    let root_path = workspace.join("main.lsl");
+    let include_text = concat!(
+        "integer shared_value = 0;\n",
+        "integer check() { if (shared_value = 1) { shared_value = 2; } return shared_value; }\n",
+    );
+    let root_text = concat!(
+        "#include \"shared.inc\"\n",
+        "default { state_entry() { shared_value = check(); } }\n",
+    );
+    fs::write(&include_path, include_text).unwrap();
+    fs::write(&root_path, root_text).unwrap();
+    fs::write(workspace.join(".neolint.conf"), "preprocess = true\n").unwrap();
+
+    let include_uri = url::Url::from_file_path(&include_path).unwrap().to_string();
+    let root_uri = url::Url::from_file_path(&root_path).unwrap().to_string();
+    let workspace_uri = url::Url::from_directory_path(&workspace)
+        .unwrap()
+        .to_string();
+    let mut client = LspClient::new(&workspace_uri);
+
+    // Keep the include open as its own editable document before opening the root.
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": include_uri,
+                "languageId": "lsl",
+                "version": 4,
+                "text": include_text
+            }
+        }
+    }));
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": root_uri,
+                "languageId": "lsl",
+                "version": 1,
+                "text": root_text
+            }
+        }
+    }));
+
+    let opened = client.receive_until(|message| is_publish(message, &include_uri, Some(4)));
+    let publication = opened
+        .iter()
+        .rev()
+        .find(|message| is_publish(message, &include_uri, Some(4)))
+        .expect("open include diagnostics");
+    let diagnostic = publication["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|diagnostic| diagnostic["code"] == "SEM041")
+        .expect("SEM041 in the included document")
+        .clone();
+
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": 74,
+        "method": "textDocument/codeAction",
+        "params": {
+            "textDocument": { "uri": include_uri },
+            "range": diagnostic["range"],
+            "context": { "diagnostics": [diagnostic.clone()], "only": ["quickfix"] }
+        }
+    }));
+    let response = client.receive_until(|message| message.get("id") == Some(&json!(74)));
+    let actions = response
+        .iter()
+        .find(|message| message.get("id") == Some(&json!(74)))
+        .unwrap()["result"]
+        .as_array()
+        .expect("include code action array");
+    assert_eq!(actions.len(), 1, "{actions:#?}");
+    assert_eq!(
+        actions[0]["edit"]["documentChanges"][0]["textDocument"]["uri"],
+        include_uri
+    );
+    assert_eq!(
+        actions[0]["edit"]["documentChanges"][0]["textDocument"]["version"],
+        4
+    );
+
+    // A new include revision must invalidate the prior root-produced edit.
+    let updated_include = include_text.replace("if (shared_value = 1)", "if ((shared_value = 1))");
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": include_uri, "version": 5 },
+            "contentChanges": [{ "text": updated_include }]
+        }
+    }));
+    let updated = client.receive_until(|message| is_publish(message, &include_uri, Some(5)));
+    let updated_publication = updated
+        .iter()
+        .rev()
+        .find(|message| is_publish(message, &include_uri, Some(5)))
+        .unwrap();
+    assert!(
+        updated_publication["params"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["code"] != "SEM041"),
+        "the included buffer's current diagnostics should no longer contain SEM041"
+    );
+
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": 75,
+        "method": "textDocument/codeAction",
+        "params": {
+            "textDocument": { "uri": include_uri },
+            "range": diagnostic["range"],
+            "context": { "diagnostics": [diagnostic], "only": ["quickfix"] }
+        }
+    }));
+    let stale_response = client.receive_until(|message| message.get("id") == Some(&json!(75)));
+    assert_eq!(
+        stale_response
+            .iter()
+            .find(|message| message.get("id") == Some(&json!(75)))
+            .unwrap()["result"],
+        json!([]),
+        "a prior include revision must not expose a stale edit"
+    );
+
+    client.shutdown();
     fs::remove_dir_all(workspace).unwrap();
 }

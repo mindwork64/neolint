@@ -19,6 +19,7 @@ pub(crate) mod usage;
 use crate::ast::Ast;
 use crate::builtins;
 use crate::cancellation::AnalysisCancellationToken;
+use crate::diagnostic::resolve::PreparedDiagnostic;
 use crate::diagnostic::Diagnostic;
 use crate::target::{OsslAllowlist, TargetProfile};
 
@@ -100,15 +101,15 @@ pub fn analyze_ast_with_target_options(
     )
 }
 
-/// Run target-aware AST semantics with an explicit project God Mode setting.
-pub(crate) fn analyze_ast_with_target_options_and_god_mode(
+/// Internal prepared-coordinate form that preserves rule-provided fixes.
+pub(crate) fn analyze_ast_prepared_with_target_options_and_god_mode(
     ast: &Ast,
     syntax_diagnostics: &[Diagnostic],
     environment_reliable: bool,
     target: TargetProfile,
     ossl_allowlist: &OsslAllowlist,
     god_mode_enabled: bool,
-) -> Vec<Diagnostic> {
+) -> Vec<PreparedDiagnostic> {
     analyze_ast_with_target_options_and_god_mode_controlled(
         ast,
         syntax_diagnostics,
@@ -121,9 +122,32 @@ pub(crate) fn analyze_ast_with_target_options_and_god_mode(
     .expect("analysis without a cancellation token cannot be cancelled")
 }
 
-/// Cancellation-aware form used by the LSP worker. Checkpoints sit between
-/// independent semantic passes, so a cancelled run never returns partial diagnostics.
-pub(crate) fn analyze_ast_with_target_options_and_god_mode_cancellable(
+/// Run target-aware AST semantics with an explicit project God Mode setting.
+pub(crate) fn analyze_ast_with_target_options_and_god_mode(
+    ast: &Ast,
+    syntax_diagnostics: &[Diagnostic],
+    environment_reliable: bool,
+    target: TargetProfile,
+    ossl_allowlist: &OsslAllowlist,
+    god_mode_enabled: bool,
+) -> Vec<Diagnostic> {
+    analyze_ast_prepared_with_target_options_and_god_mode(
+        ast,
+        syntax_diagnostics,
+        environment_reliable,
+        target,
+        ossl_allowlist,
+        god_mode_enabled,
+    )
+    .into_iter()
+    .map(PreparedDiagnostic::into_diagnostic)
+    .collect()
+}
+
+/// Cancellation-aware prepared-coordinate form used by the analysis pipeline.
+/// Checkpoints sit between independent semantic passes, so a cancelled run never
+/// returns partial diagnostics.
+pub(crate) fn analyze_ast_prepared_with_target_options_and_god_mode_cancellable(
     ast: &Ast,
     syntax_diagnostics: &[Diagnostic],
     environment_reliable: bool,
@@ -131,7 +155,7 @@ pub(crate) fn analyze_ast_with_target_options_and_god_mode_cancellable(
     ossl_allowlist: &OsslAllowlist,
     god_mode_enabled: bool,
     cancellation: &AnalysisCancellationToken,
-) -> Option<Vec<Diagnostic>> {
+) -> Option<Vec<PreparedDiagnostic>> {
     analyze_ast_with_target_options_and_god_mode_controlled(
         ast,
         syntax_diagnostics,
@@ -152,7 +176,7 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
     ossl_allowlist: &OsslAllowlist,
     god_mode_enabled: bool,
     cancellation: Option<&AnalysisCancellationToken>,
-) -> Option<Vec<Diagnostic>> {
+) -> Option<Vec<PreparedDiagnostic>> {
     macro_rules! checkpoint {
         () => {
             if cancellation.is_some_and(|token| token.is_cancelled()) {
@@ -174,17 +198,22 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
     checkpoint!();
     let calls = calls::collect_calls(ast, &scopes);
     checkpoint!();
-    let mut diagnostics = Vec::new();
-    diagnostics.extend(rules::duplicate_globals::check(ast));
-    diagnostics.extend(rules::duplicate_locals::check(&scopes));
-    diagnostics.extend(rules::duplicate_events::check(ast, builtin_events));
-    diagnostics.extend(rules::state_namespace::check_with_builtins(
+    let mut diagnostics = Vec::<PreparedDiagnostic>::new();
+    macro_rules! push_rule {
+        ($items:expr) => {
+            diagnostics.extend($items.into_iter().map(PreparedDiagnostic::from_diagnostic));
+        };
+    }
+    push_rule!(rules::duplicate_globals::check(ast));
+    push_rule!(rules::duplicate_locals::check(&scopes));
+    push_rule!(rules::duplicate_events::check(ast, builtin_events));
+    push_rule!(rules::state_namespace::check_with_builtins(
         ast,
         &scopes,
         builtin_functions,
     ));
     checkpoint!();
-    diagnostics.extend(rules::builtin_calls::check_with_builtins(
+    push_rule!(rules::builtin_calls::check_with_builtins(
         &calls,
         &scopes,
         &functions,
@@ -193,39 +222,39 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
         target,
     ));
     checkpoint!();
-    diagnostics.extend(rules::user_calls::check(
+    push_rule!(rules::user_calls::check(
         &calls,
         &scopes,
         &functions,
         syntax_diagnostics,
     ));
     checkpoint!();
-    diagnostics.extend(rules::event_signatures::check(ast, builtin_events));
-    diagnostics.extend(rules::explicit_casts::check(
+    push_rule!(rules::event_signatures::check(ast, builtin_events));
+    push_rule!(rules::explicit_casts::check(
         &expressions.expressions,
         &scopes,
         &functions,
     ));
     checkpoint!();
-    diagnostics.extend(rules::variable_initializers::check(
+    push_rule!(rules::variable_initializers::check(
         &expressions.initializers,
         &scopes,
         &functions,
     ));
     checkpoint!();
-    diagnostics.extend(rules::global_initializers::check(
+    push_rule!(rules::global_initializers::check(
         &expressions.initializers,
         &scopes,
         environment_reliable,
     ));
     checkpoint!();
-    diagnostics.extend(rules::list_semantics::check_empty_states(
+    push_rule!(rules::list_semantics::check_empty_states(
         ast,
         syntax_diagnostics,
         environment_reliable,
     ));
     checkpoint!();
-    diagnostics.extend(rules::list_semantics::check(
+    push_rule!(rules::list_semantics::check(
         &expressions.expressions,
         &scopes,
         &functions,
@@ -233,7 +262,7 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
         environment_reliable,
     ));
     checkpoint!();
-    diagnostics.extend(rules::firestorm_switches::check(
+    push_rule!(rules::firestorm_switches::check(
         ast,
         &scopes,
         &functions,
@@ -241,19 +270,19 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
         environment_reliable,
     ));
     checkpoint!();
-    diagnostics.extend(rules::assignments::check(
+    push_rule!(rules::assignments::check(
         &expressions.expressions,
         &scopes,
         &functions,
     ));
     checkpoint!();
-    diagnostics.extend(rules::components::check(
+    push_rule!(rules::components::check(
         &expressions.expressions,
         &scopes,
         &functions,
     ));
     checkpoint!();
-    diagnostics.extend(rules::unresolved_variables::check_with_builtins(
+    push_rule!(rules::unresolved_variables::check_with_builtins(
         ast,
         &expressions.expressions,
         &calls,
@@ -262,14 +291,14 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
         builtin_functions,
     ));
     checkpoint!();
-    diagnostics.extend(rules::deprecated_calls::check_with_builtins(
+    push_rule!(rules::deprecated_calls::check_with_builtins(
         &calls,
         &functions,
         builtin_functions,
     ));
     checkpoint!();
-    diagnostics.extend(rules::state_targets::check(ast, builtin_events));
-    diagnostics.extend(rules::legacy_compat::check(
+    push_rule!(rules::state_targets::check(ast, builtin_events));
+    push_rule!(rules::legacy_compat::check(
         ast,
         &calls,
         &scopes,
@@ -279,14 +308,14 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
         god_mode_enabled,
     ));
     checkpoint!();
-    diagnostics.extend(rules::state_transitions::check(
+    push_rule!(rules::state_transitions::check(
         ast,
         syntax_diagnostics,
         environment_reliable,
         target,
     ));
     checkpoint!();
-    diagnostics.extend(rules::unreachable_states::check_with_builtins(
+    push_rule!(rules::unreachable_states::check_with_builtins(
         ast,
         syntax_diagnostics,
         environment_reliable,
@@ -294,7 +323,7 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
     ));
     checkpoint!();
     let jumps = flow::check_jumps(ast, &scopes, target);
-    diagnostics.extend(rules::return_hazards::check(
+    push_rule!(rules::return_hazards::check(
         ast,
         &scopes,
         syntax_diagnostics,
@@ -302,14 +331,14 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
         &jumps.invalid_code_scopes,
     ));
     checkpoint!();
-    diagnostics.extend(rules::discarded_comparisons::check(ast, syntax_diagnostics));
+    push_rule!(rules::discarded_comparisons::check(ast, syntax_diagnostics));
     diagnostics.extend(rules::condition_assignments::check(
         ast,
         syntax_diagnostics,
         environment_reliable,
     ));
     checkpoint!();
-    diagnostics.extend(rules::detection_context::check_with_builtins(
+    push_rule!(rules::detection_context::check_with_builtins(
         &calls,
         &functions,
         syntax_diagnostics,
@@ -318,7 +347,7 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
         builtin_events,
     ));
     checkpoint!();
-    diagnostics.extend(rules::math_errors::check_with_builtins(
+    push_rule!(rules::math_errors::check_with_builtins(
         &expressions.expressions,
         &scopes,
         &functions,
@@ -327,7 +356,7 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
         builtin_functions,
     ));
     checkpoint!();
-    diagnostics.extend(rules::operator_types::check(
+    push_rule!(rules::operator_types::check(
         &expressions.expressions,
         &scopes,
         &functions,
@@ -335,7 +364,7 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
         environment_reliable,
     ));
     checkpoint!();
-    diagnostics.extend(rules::binary_operator_types::check(
+    push_rule!(rules::binary_operator_types::check(
         &expressions.expressions,
         &scopes,
         &functions,
@@ -343,9 +372,9 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
         environment_reliable,
     ));
     checkpoint!();
-    diagnostics.extend(flow::check_returns(ast, &scopes, &functions));
-    diagnostics.extend(jumps.diagnostics);
-    diagnostics.extend(flow::check_missing_returns(
+    push_rule!(flow::check_returns(ast, &scopes, &functions));
+    push_rule!(jumps.diagnostics);
+    push_rule!(flow::check_missing_returns(
         ast,
         &scopes,
         &jumps.invalid_functions,
@@ -354,9 +383,9 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
     let used = usage::used_symbols(&expressions.uses, &scopes);
     let reliable =
         usage::unit_is_reliable(ast, syntax_diagnostics, environment_reliable, &expressions);
-    diagnostics.extend(rules::unused_variables::check(&scopes, &used, reliable));
-    diagnostics.extend(rules::unused_parameters::check(&scopes, &used, reliable));
-    diagnostics.extend(rules::unreachable_functions::check_with_builtins(
+    push_rule!(rules::unused_variables::check(&scopes, &used, reliable));
+    push_rule!(rules::unused_parameters::check(&scopes, &used, reliable));
+    push_rule!(rules::unreachable_functions::check_with_builtins(
         ast,
         &calls,
         &functions,
@@ -364,7 +393,7 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
         builtin_functions,
     ));
     checkpoint!();
-    diagnostics.extend(rules::target_api::check(
+    push_rule!(rules::target_api::check(
         &calls,
         &functions,
         standard_functions,
@@ -373,7 +402,7 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
         environment_reliable,
     ));
     checkpoint!();
-    diagnostics.extend(rules::ossl_allowlist::check(
+    push_rule!(rules::ossl_allowlist::check(
         &calls,
         &functions,
         target,
@@ -383,7 +412,7 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
         environment_reliable,
     ));
     checkpoint!();
-    diagnostics.extend(rules::target_events::check(
+    push_rule!(rules::target_events::check(
         ast,
         &builtins::definitions().events,
         builtin_events,
@@ -392,7 +421,7 @@ fn analyze_ast_with_target_options_and_god_mode_controlled(
         environment_reliable,
     ));
     checkpoint!();
-    diagnostics.extend(rules::target_constants::check(
+    push_rule!(rules::target_constants::check(
         &expressions.expressions,
         &scopes,
         &builtins::definitions().constants,

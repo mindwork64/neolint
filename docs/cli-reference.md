@@ -21,6 +21,8 @@ positional inputs.
 | `--project FILE` | Analyze scripts listed in a project manifest; mutually exclusive with positional inputs. |
 | `--disable RULES` | Disable comma-separated rule codes. |
 | `--severity RULE=LEVEL` | Override severity for a rule; `LEVEL` is `error`, `warning`, or `info`. |
+| `--fix` | Apply every safe, rule-provided fix, then reanalyze the inputs and report diagnostics for the new content. AST engine only; mutually exclusive with `--fix-dry-run`. |
+| `--fix-dry-run` | Print the safe-fix plan to stderr without reading, creating, or modifying files. AST engine only. |
 | `--tokens` | Print lexer tokens before human diagnostics. Cannot be combined with `--format json`. In preprocessed mode these are tokens of the prepared root buffer. |
 | `--preprocess` | Enable the standard LSL preprocessor. |
 | `--dialect lsl\|firestorm` | Select the preprocessing dialect. `firestorm` enables preprocessing. |
@@ -37,6 +39,47 @@ Options may be repeated where meaningful. `--disable`, `--severity`, and `--ossl
 Without preprocessing flags, the default AST path uses identity preparation: the source bytes are copied unchanged into a prepared buffer so the engine API has a source map, but macros and includes are not expanded and Firestorm extension gates stay off. For ordinary positional file/directory invocations, explicit `--engine legacy` without preprocessing keeps the historical direct Legacy path, whose diagnostics are unchanged from previous releases. Project-manifest invocations use the shared unit runner for every script, including plain Legacy scripts; those project entries therefore use the unit-based diagnostic caps. Unit-based runs of every engine, including `--engine legacy --preprocess`, apply display suppression before the rendered-diagnostic cap, so disabling a rule can avoid a terminal `PRE039`. Include directories require `--preprocess` or `--dialect firestorm`; otherwise the CLI exits with code 2. `--tokens` in prepared mode shows tokens from the prepared root buffer, not the included files separately.
 
 `--tokens` cannot be combined with `--format json`; that combination exits with code 2.
+
+## Safe fixes (preview and apply)
+
+Rules can attach a typed fix to their diagnostic through the shared
+`Fix`/`FixEdit` API. Fixes are classified as `Safe`, `ReviewRequired`, or
+`Unsafe`; only `Safe` fixes are ever offered or applied. `SEM041` is the first
+rule that provides one: it inserts parentheses around the whole assignment
+expression (`if (value = 1)` becomes `if ((value = 1))`). It never replaces `=`
+with `==`, because that can change runtime behavior.
+
+Without `--fix` or `--fix-dry-run`, the CLI is strictly read-only regardless of
+available fixes. Fix flags do not change the ordinary diagnostic stream, JSON v1
+shape, exit codes, suppression, or severity handling.
+
+`--fix-dry-run` writes a preview to stderr with the target path, rule code, fix
+title, range and changed text. It performs no writes, creates no temporary files
+and does not change file metadata. Diagnostics are still printed to stdout in
+the selected format.
+
+`--fix` applies safe fixes to the original files and then reanalyzes the inputs
+so the reported diagnostics and exit status describe the new content. Only
+direct, byte-identical mappings to real local source files are eligible:
+macro-expanded, generated, include-overlay and unresolvable ranges are rejected.
+A fix is atomic: if any edit cannot be mapped or validated, the whole fix is
+dropped. For each file, all collected fixes are validated together; an overlap,
+ambiguous insertion order, stale snapshot or write error prevents any write to
+that file. Identical complete fix proposals from multiple roots are deduplicated;
+edits are never deduplicated individually across different proposals. Valid
+independent files may still be fixed. Replacement uses an exclusively created
+same-directory temporary file and rename, preserving UTF-8 bytes, LF/CRLF/CR
+line endings and the original file permissions. The input snapshot is checked
+again immediately before rename; a stale file is not replaced. A leading UTF-8
+BOM is currently a `LEX000` lexical error, so such a file receives no fix and
+its bytes are left untouched. Existing diagnostics and exit codes are unaffected
+by the presence of fixes.
+
+Stdin (`-`), `--engine legacy` and `--engine compare` are not supported with fix
+flags; those combinations exit with code 2 before any analysis. A file that
+changes between analysis and write is reported as a stale input; it is not
+overwritten and the run exits 2. This remains true across files, directories and
+`--project` mode.
 
 ## Engines
 
@@ -214,7 +257,7 @@ The default no-preprocess AST path is unit-based and capped: it applies the per-
 | --- | --- |
 | `0` | No error-severity diagnostics. Warnings and info diagnostics do not fail the run. |
 | `1` | At least one error-severity diagnostic remains after configuration. |
-| `2` | Command-line, input, configuration, or file-read error. |
+| `2` | Command-line, input, configuration, file-read, stale-fix or fix-write error. |
 | `3` | Compare mode only: at least one unit's semantic comparison is unmatched. |
 
 Configured severity changes affect exit status. For example, `--severity SEM012=error` makes a warning-producing run exit 1. Exit code `3` takes precedence over `1` when a Compare report is unmatched, but never over `2`: input, configuration, file-read, and preparation failures still exit 2. A matching Compare report with displayed Legacy error diagnostics exits 1, and a matched report with no errors exits 0.
@@ -236,6 +279,9 @@ neolint --dialect firestorm script.lsl
 neolint --engine ast script.lsl
 neolint --engine=compare --format json script.lsl
 neolint --project neolint.project
+neolint --fix-dry-run ./scripts/
+neolint --fix script.lsl
+neolint --fix --project neolint.project
 ```
 
 See [configuration.md](configuration.md), [diagnostics.md](diagnostics.md), and [firestorm-preprocessor.md](firestorm-preprocessor.md).
