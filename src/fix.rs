@@ -163,26 +163,28 @@ pub(crate) fn validate_fix_structure(fix: &Fix) -> Result<(), EditValidationErro
 
 /// Whether any pair of ranges overlaps or has an ambiguous insertion order.
 pub(crate) fn edits_conflict(ranges: impl IntoIterator<Item = Span>) -> bool {
-    let ranges: Vec<Span> = ranges.into_iter().collect();
-    for (index, left) in ranges.iter().enumerate() {
-        for right in &ranges[index + 1..] {
-            if ranges_conflict(*left, *right) {
+    // Sort non-empty ranges before insertions at the same offset. A sweep then
+    // detects overlaps and ambiguous insertions in O(n log n), even when a
+    // file has thousands of independent diagnostics.
+    let mut ranges: Vec<Span> = ranges.into_iter().collect();
+    ranges.sort_unstable_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
+
+    let mut furthest_non_empty_end = 0usize;
+    let mut previous_insertion = None;
+    for range in ranges {
+        if range.start == range.end {
+            if previous_insertion == Some(range.start) || range.start < furthest_non_empty_end {
                 return true;
             }
+            previous_insertion = Some(range.start);
+        } else {
+            if range.start < furthest_non_empty_end {
+                return true;
+            }
+            furthest_non_empty_end = furthest_non_empty_end.max(range.end);
         }
     }
     false
-}
-
-fn ranges_conflict(left: Span, right: Span) -> bool {
-    let left_empty = left.start == left.end;
-    let right_empty = right.start == right.end;
-    match (left_empty, right_empty) {
-        (true, true) => left.start == right.start,
-        (true, false) => right.start <= left.start && left.start < right.end,
-        (false, true) => left.start <= right.start && right.start < left.end,
-        (false, false) => left.start < right.end && right.start < left.end,
-    }
 }
 
 /// Validate and apply a set of non-overlapping edits to one immutable snapshot.
@@ -275,6 +277,15 @@ mod tests {
             Err(EditValidationError::NotCharBoundary)
         );
         assert_eq!(apply_edits("abcdef", &[]), Err(EditValidationError::Empty));
+    }
+
+    #[test]
+    fn conflict_sweep_handles_nested_ranges_and_half_open_boundaries() {
+        assert!(edits_conflict([span(1, 8), span(2, 4)]));
+        assert!(!edits_conflict([span(1, 4), span(4, 7)]));
+        assert!(!edits_conflict([span(1, 4), span(4, 4)]));
+        assert!(edits_conflict([span(1, 5), span(4, 4)]));
+        assert!(edits_conflict([span(3, 3), span(3, 3)]));
     }
 
     #[test]

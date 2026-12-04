@@ -208,13 +208,15 @@ action inserts one pair of parentheses around the whole assignment expression.
 It preserves the assignment operator, formatting and runtime behavior and never
 replaces `=` with `==`.
 
-The server offers a fix only when every edit maps directly and unambiguously to
-one contiguous, byte-identical range of the requested open document, and only
-when the anchored fix was computed for the current document version and server
-revision. Macro expansions, generated text, include-origin text and ranges
-crossing removed preprocessor gaps are rejected. Multi-document fixes are not
-offered in this version; edits must target the root document that was asked
-about.
+The server offers a fix only when every edit maps directly and unambiguously
+to the same open source document, and only when the anchored fix was computed
+for that document's current version and server-local revision. This applies to
+both a root `.lsl` document and an open `.inc`/`.h` document that supplied included
+text. The action is attached to the document that owns the diagnostic, even
+when the diagnostic was produced by another root's analysis. Macro expansions,
+generated text, ambiguous insertion boundaries and ranges crossing removed
+preprocessor gaps are rejected. A single fix may not span multiple documents;
+every edit in its group must target the URI queried by the code-action request.
 
 Each action is returned as a versioned `WorkspaceEdit.documentChanges`
 `TextDocumentEdit` containing the exact document URI and expected document

@@ -65,11 +65,15 @@ macro-expanded, generated, include-overlay and unresolvable ranges are rejected.
 A fix is atomic: if any edit cannot be mapped or validated, the whole fix is
 dropped. For each file, all collected fixes are validated together; an overlap,
 ambiguous insertion order, stale snapshot or write error prevents any write to
-that file. Valid independent files may still be fixed. Replacement uses a
-same-directory temporary file and rename, preserving UTF-8 bytes, LF/CRLF/CR line endings and the original file
-permissions. A leading UTF-8 BOM is currently a `LEX000` lexical error, so such
-a file receives no fix and its bytes are left untouched. Existing
-diagnostics and exit codes are unaffected by the presence of fixes.
+that file. Identical complete fix proposals from multiple roots are deduplicated;
+edits are never deduplicated individually across different proposals. Valid
+independent files may still be fixed. Replacement uses an exclusively created
+same-directory temporary file and rename, preserving UTF-8 bytes, LF/CRLF/CR
+line endings and the original file permissions. The input snapshot is checked
+again immediately before rename; a stale file is not replaced. A leading UTF-8
+BOM is currently a `LEX000` lexical error, so such a file receives no fix and
+its bytes are left untouched. Existing diagnostics and exit codes are unaffected
+by the presence of fixes.
 
 Stdin (`-`), `--engine legacy` and `--engine compare` are not supported with fix
 flags; those combinations exit with code 2 before any analysis. A file that

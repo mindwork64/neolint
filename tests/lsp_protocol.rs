@@ -3728,3 +3728,143 @@ fn code_action_uses_utf16_ranges_for_unicode_crlf_source() {
     client.shutdown();
     fs::remove_dir_all(workspace).unwrap();
 }
+
+#[test]
+fn code_action_is_available_for_an_open_include_document_and_invalidated_on_change() {
+    let workspace = unique_workspace("neolint-lsp-include-code-action");
+    let include_path = workspace.join("shared.inc");
+    let root_path = workspace.join("main.lsl");
+    let include_text = concat!(
+        "integer shared_value = 0;\n",
+        "integer check() { if (shared_value = 1) { shared_value = 2; } return shared_value; }\n",
+    );
+    let root_text = concat!(
+        "#include \"shared.inc\"\n",
+        "default { state_entry() { shared_value = check(); } }\n",
+    );
+    fs::write(&include_path, include_text).unwrap();
+    fs::write(&root_path, root_text).unwrap();
+    fs::write(workspace.join(".neolint.conf"), "preprocess = true\n").unwrap();
+
+    let include_uri = url::Url::from_file_path(&include_path).unwrap().to_string();
+    let root_uri = url::Url::from_file_path(&root_path).unwrap().to_string();
+    let workspace_uri = url::Url::from_directory_path(&workspace)
+        .unwrap()
+        .to_string();
+    let mut client = LspClient::new(&workspace_uri);
+
+    // Keep the include open as its own editable document before opening the root.
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": include_uri,
+                "languageId": "lsl",
+                "version": 4,
+                "text": include_text
+            }
+        }
+    }));
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": root_uri,
+                "languageId": "lsl",
+                "version": 1,
+                "text": root_text
+            }
+        }
+    }));
+
+    let opened = client.receive_until(|message| is_publish(message, &include_uri, Some(4)));
+    let publication = opened
+        .iter()
+        .rev()
+        .find(|message| is_publish(message, &include_uri, Some(4)))
+        .expect("open include diagnostics");
+    let diagnostic = publication["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|diagnostic| diagnostic["code"] == "SEM041")
+        .expect("SEM041 in the included document")
+        .clone();
+
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": 74,
+        "method": "textDocument/codeAction",
+        "params": {
+            "textDocument": { "uri": include_uri },
+            "range": diagnostic["range"],
+            "context": { "diagnostics": [diagnostic.clone()], "only": ["quickfix"] }
+        }
+    }));
+    let response = client.receive_until(|message| message.get("id") == Some(&json!(74)));
+    let actions = response
+        .iter()
+        .find(|message| message.get("id") == Some(&json!(74)))
+        .unwrap()["result"]
+        .as_array()
+        .expect("include code action array");
+    assert_eq!(actions.len(), 1, "{actions:#?}");
+    assert_eq!(
+        actions[0]["edit"]["documentChanges"][0]["textDocument"]["uri"],
+        include_uri
+    );
+    assert_eq!(
+        actions[0]["edit"]["documentChanges"][0]["textDocument"]["version"],
+        4
+    );
+
+    // A new include revision must invalidate the prior root-produced edit.
+    let updated_include = include_text.replace("if (shared_value = 1)", "if ((shared_value = 1))");
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": include_uri, "version": 5 },
+            "contentChanges": [{ "text": updated_include }]
+        }
+    }));
+    let updated = client.receive_until(|message| is_publish(message, &include_uri, Some(5)));
+    let updated_publication = updated
+        .iter()
+        .rev()
+        .find(|message| is_publish(message, &include_uri, Some(5)))
+        .unwrap();
+    assert!(
+        updated_publication["params"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["code"] != "SEM041"),
+        "the included buffer's current diagnostics should no longer contain SEM041"
+    );
+
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": 75,
+        "method": "textDocument/codeAction",
+        "params": {
+            "textDocument": { "uri": include_uri },
+            "range": diagnostic["range"],
+            "context": { "diagnostics": [diagnostic], "only": ["quickfix"] }
+        }
+    }));
+    let stale_response = client.receive_until(|message| message.get("id") == Some(&json!(75)));
+    assert_eq!(
+        stale_response
+            .iter()
+            .find(|message| message.get("id") == Some(&json!(75)))
+            .unwrap()["result"],
+        json!([]),
+        "a prior include revision must not expose a stale edit"
+    );
+
+    client.shutdown();
+    fs::remove_dir_all(workspace).unwrap();
+}

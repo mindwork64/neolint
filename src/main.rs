@@ -34,7 +34,7 @@ use neolint::{
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
@@ -1326,24 +1326,22 @@ fn apply_fix_candidates(candidates: &[FixCandidate]) -> bool {
         for candidate in &group {
             if !unique_fixes
                 .iter()
-                .any(|existing| **existing == candidate.fix)
+                .any(|existing| same_fix_proposal(existing, &candidate.fix))
             {
                 unique_fixes.push(&candidate.fix);
             }
         }
-        let mut edits: Vec<(neolint::Span, &str)> = Vec::new();
-        for fix in &unique_fixes {
-            for edit in &fix.edits {
-                let replacement = edit.replacement.as_str();
-                if edits
+        // Only complete proposals are deduplicated. Do not silently remove a
+        // shared edit from two different fixes: the combined package must be
+        // validated as-is and rejected if those proposals conflict.
+        let edits: Vec<(neolint::Span, &str)> = unique_fixes
+            .iter()
+            .flat_map(|fix| {
+                fix.edits
                     .iter()
-                    .any(|(span, existing)| *span == edit.span && *existing == replacement)
-                {
-                    continue;
-                }
-                edits.push((edit.span, replacement));
-            }
-        }
+                    .map(|edit| (edit.span, edit.replacement.as_str()))
+            })
+            .collect();
 
         match apply_file_plan(&path, snapshot, &edits) {
             Ok(()) => {}
@@ -1363,6 +1361,32 @@ fn apply_fix_candidates(candidates: &[FixCandidate]) -> bool {
     failed
 }
 
+/// Two proposals are duplicates only when their complete edit groups, title
+/// and safety classification match. Source IDs are deliberately ignored here:
+/// the same physical include can receive different unit-local IDs in separate
+/// root analyses, while the path grouping above already proves file identity.
+fn same_fix_proposal(left: &neolint::Fix, right: &neolint::Fix) -> bool {
+    if left.title != right.title
+        || left.safety != right.safety
+        || left.edits.len() != right.edits.len()
+    {
+        return false;
+    }
+    let mut left_edits: Vec<_> = left
+        .edits
+        .iter()
+        .map(|edit| (edit.span.start, edit.span.end, edit.replacement.as_str()))
+        .collect();
+    let mut right_edits: Vec<_> = right
+        .edits
+        .iter()
+        .map(|edit| (edit.span.start, edit.span.end, edit.replacement.as_str()))
+        .collect();
+    left_edits.sort_unstable();
+    right_edits.sort_unstable();
+    left_edits == right_edits
+}
+
 /// Validate and atomically replace one file from one analysis snapshot.
 fn apply_file_plan(
     path: &Path,
@@ -1371,40 +1395,88 @@ fn apply_file_plan(
 ) -> Result<(), String> {
     let updated = neolint::fix::apply_edits(snapshot, edits)
         .map_err(|error| format!("edit conflict ({error:?})"))?;
-    let current =
-        fs::read_to_string(path).map_err(|error| format!("cannot re-read input: {error}"))?;
-    if current != snapshot {
+    let current = fs::read(path).map_err(|error| format!("cannot re-read input: {error}"))?;
+    if current != snapshot.as_bytes() {
         return Err("input changed after analysis (stale snapshot)".to_owned());
     }
-    write_atomically(path, updated.as_bytes()).map_err(|error| format!("cannot write: {error}"))
+    write_atomically(path, snapshot.as_bytes(), updated.as_bytes()).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            "input changed after analysis (stale snapshot)".to_owned()
+        } else {
+            format!("cannot write: {error}")
+        }
+    })
 }
 
-/// Replace a file through a same-directory temporary file and rename.
-fn write_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+/// Exclusively create a new temporary file. Exclusive creation at the OS
+/// level ensures a pre-existing symlink or file is never followed.
+fn create_new_temporary_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Source contents are private until the atomic rename completes.
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Create a short, collision-resistant same-directory temporary path.
+fn create_temporary_file(parent: &Path) -> std::io::Result<(PathBuf, fs::File)> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+    for _ in 0..128 {
+        let temporary = parent.join(format!(
+            ".neolint-fix-{}-{}.tmp",
+            process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match create_new_temporary_file(&temporary) {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique NeoLint temporary file after 128 attempts",
+    ))
+}
+
+/// Replace a file through an exclusively-created same-directory temporary
+/// file and rename. Metadata failures are fatal rather than silently dropping
+/// permission preservation.
+fn write_atomically(path: &Path, expected_snapshot: &[u8], contents: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "neolint-input".to_owned());
-    let temporary = parent.join(format!(
-        ".neolint-fix-{}-{}-{}.tmp",
-        process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed),
-        name
-    ));
-    let permissions = fs::metadata(path)
-        .ok()
-        .map(|metadata| metadata.permissions());
-    let result = (|| {
-        fs::write(&temporary, contents)?;
-        if let Some(permissions) = permissions {
-            fs::set_permissions(&temporary, permissions)?;
+    let permissions = fs::metadata(path)?.permissions();
+    let (temporary, mut file) = create_temporary_file(parent)?;
+    let write_result = (|| {
+        file.write_all(contents)?;
+        file.set_permissions(permissions.clone())?;
+        file.sync_all()
+    })();
+    drop(file);
+
+    // Recheck after the temporary file is fully staged, immediately before
+    // replacement, so edits made while we were writing the temp are refused.
+    let result = write_result.and_then(|()| {
+        if fs::metadata(path)?.permissions() != permissions {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "input permissions changed after analysis",
+            ));
+        }
+        let current = fs::read(path)?;
+        if current != expected_snapshot {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "input changed after analysis (stale snapshot)",
+            ));
         }
         fs::rename(&temporary, path)
-    })();
+    });
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
@@ -2101,6 +2173,12 @@ mod fix_apply_tests {
         }
     }
 
+    fn source_id(name: &str) -> neolint::SourceId {
+        let mut run = AnalysisRun::new().unwrap();
+        let index = run.add_prepared_text(name, "integer value = 0;").unwrap();
+        run.unit(index).unwrap().root().unwrap()
+    }
+
     #[test]
     fn apply_file_plan_preserves_bom_and_crlf() {
         let contents = "\u{feff}if (value = 1) {\r\n}\r\n";
@@ -2139,5 +2217,88 @@ mod fix_apply_tests {
         assert!(error.contains("conflict"), "{error}");
         assert_eq!(fs::read_to_string(&path).unwrap(), contents);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn fix_proposals_are_deduplicated_only_when_the_complete_edit_groups_match() {
+        let source_a = source_id("first.lsl");
+        let source_b = source_id("second.lsl");
+        let make_fix = |source, edits: Vec<(usize, &str)>| neolint::Fix {
+            title: "Mark assignment as intentional".to_owned(),
+            safety: neolint::FixSafety::Safe,
+            edits: edits
+                .into_iter()
+                .map(|(offset, replacement)| neolint::FixEdit {
+                    source,
+                    span: point(offset),
+                    replacement: replacement.to_owned(),
+                })
+                .collect(),
+        };
+        let first = make_fix(source_a, vec![(3, "("), (8, ")")]);
+        let same_include_fix = make_fix(source_b, vec![(8, ")"), (3, "(")]);
+        let partial_overlap = make_fix(source_b, vec![(3, "("), (12, ")")]);
+        assert!(same_fix_proposal(&first, &same_include_fix));
+        assert!(!same_fix_proposal(&first, &partial_overlap));
+
+        let mut combined = Vec::new();
+        for fix in [&first, &partial_overlap] {
+            combined.extend(
+                fix.edits
+                    .iter()
+                    .map(|edit| (edit.span, edit.replacement.as_str())),
+            );
+        }
+        assert_eq!(
+            neolint::apply_edits("abcdefghijklmnop", &combined),
+            Err(neolint::EditValidationError::Conflict),
+            "the shared insertion must not be silently deduplicated from distinct fixes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusive_temp_creation_does_not_follow_a_preexisting_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let path = temp_file("original contents");
+        let directory = path.parent().unwrap();
+        let target = directory.join("victim");
+        let link = directory.join("candidate.tmp");
+        fs::write(&target, "do not overwrite").unwrap();
+        symlink(&target, &link).unwrap();
+
+        let error = create_new_temporary_file(&link).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "do not overwrite");
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn atomic_writer_rechecks_snapshot_after_staging() {
+        let path = temp_file("new contents");
+        let error = write_atomically(&path, b"old contents", b"fixed contents").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&path).unwrap(), b"new contents");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn atomic_writer_uses_a_short_temp_name_independent_of_source_name() {
+        let directory = std::env::temp_dir().join(format!(
+            "neolint-fix-long-name-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let long_name = format!("{}.lsl", "a".repeat(240));
+        let path = directory.join(long_name);
+        fs::write(&path, "before").unwrap();
+
+        write_atomically(&path, b"before", b"after").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"after");
+
+        fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -360,6 +360,7 @@ struct RootFix {
     diagnostic: LspDiagnostic,
     uri: Url,
     version: i32,
+    revision: u64,
     fix: Fix,
 }
 
@@ -1570,24 +1571,26 @@ fn analyze_document_with_reuse(
             },
             ..Default::default()
         };
-        if Some(rendered.source()) == root_source {
-            if let Some(open_source) = open_documents.get(&source_uri) {
-                for fix in rendered.fixes() {
-                    if fix.safety != FixSafety::Safe
-                        || fix
-                            .edits
-                            .iter()
-                            .any(|edit| edit.source != rendered.source())
-                    {
-                        continue;
-                    }
-                    fixes.push(RootFix {
-                        diagnostic: diagnostic.clone(),
-                        uri: source_uri.clone(),
-                        version: open_source.version,
-                        fix: fix.clone(),
-                    });
+        // A fix belongs to the source document that owns the diagnostic, not
+        // necessarily the analysis root. Open include buffers are first-class
+        // edit targets when the source map proves every edit is direct.
+        if let Some(open_source) = open_documents.get(&source_uri) {
+            for fix in rendered.fixes() {
+                if fix.safety != FixSafety::Safe
+                    || fix
+                        .edits
+                        .iter()
+                        .any(|edit| edit.source != rendered.source())
+                {
+                    continue;
                 }
+                fixes.push(RootFix {
+                    diagnostic: diagnostic.clone(),
+                    uri: source_uri.clone(),
+                    version: open_source.version,
+                    revision: open_source.revision,
+                    fix: fix.clone(),
+                });
             }
         }
         output.entry(source_uri).or_default().push(diagnostic);
@@ -2071,16 +2074,41 @@ fn code_actions_at(
         return Vec::new();
     }
     let uri = &params.text_document.uri;
-    let Some((document, cached)) = current_cached_symbols(state, uri) else {
+    let Some(document) = state.documents.get(uri) else {
         return Vec::new();
     };
+
+    // Fixes can originate from any current root analysis that includes this
+    // document. The document's own version and revision are checked separately
+    // from the root cache's snapshot so an include edit cannot reuse stale fixes.
+    let mut matching_fixes = Vec::new();
+    for (root_uri, cached) in &state.symbols_by_root {
+        let Some(root_document) = state.documents.get(root_uri) else {
+            continue;
+        };
+        if cached.version != root_document.version || cached.revision != root_document.revision {
+            continue;
+        }
+        for anchored in &cached.fixes {
+            if &anchored.uri == uri
+                && anchored.version == document.version
+                && anchored.revision == document.revision
+            {
+                matching_fixes.push(anchored);
+            }
+        }
+    }
+
     let mut actions = Vec::new();
     let mut emitted = HashSet::new();
 
     for requested in &params.context.diagnostics {
-        for anchored in &cached.fixes {
+        for anchored in &matching_fixes {
             // The fix must belong to this exact open document snapshot.
-            if &anchored.uri != uri || anchored.version != document.version {
+            if &anchored.uri != uri
+                || anchored.version != document.version
+                || anchored.revision != document.revision
+            {
                 continue;
             }
             if anchored.fix.safety != FixSafety::Safe
