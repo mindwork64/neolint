@@ -148,10 +148,11 @@ and diagnostic order follows the manifest. See [project-model.md](project-model.
 - v1.3.0 is the current published stable release. Future releases must use
   a dedicated preparation PR, validated version tag and explicit publication
   step as documented in [releasing.md](releasing.md).
-- PR #149 (`fix/windows-runner-git-bash-path`) remains open against `main`.
-  Codex reviewed its current head (`cc32757`) without findings, and the
-  self-hosted Windows workflow passed. It changes release-build automation
-  only; it is not part of the v1.3.0 tagged source or published package.
+- PR #149 (`fix/windows-runner-git-bash-path`) was merged into `main` on
+  2026-11-29 as commit `4c6362f7539f`. The self-hosted Windows release workflow
+  passed its build, CLI/LSP smoke tests, archive validation and checksum
+  verification. The workflow remains a manual release-only job; it is not part
+  of the v1.3.0 tagged source or published package.
 - Legacy retirement is not part of v1.3.0 and requires a separate decision.
 - Known evidence limits: benchmark timings are single-host/Linux measurements;
   sub-10 ms rows include process-startup and scheduler noise; peak RSS was
