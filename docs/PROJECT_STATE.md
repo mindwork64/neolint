@@ -93,6 +93,11 @@ tests and user-facing documentation; update this file at meaningful boundaries.
 
 ## Architecture
 
+LSP incremental AST reuse: per-root retained clean top-level items; exact
+prepared bytes + token boundaries + parser options are the reuse key, and all
+upstream/semantic/index work is recomputed. Full parsing remains the fallback.
+See [`architecture/lsp-incremental-analysis.md`](architecture/lsp-incremental-analysis.md).
+
 CLI/config target profile + preprocessing dialect → `AnalysisRun` → `AnalysisUnit` → SourceManager / optional preprocessor →
 PreparedSource + SourceMap → Legacy, AST or Compare → source-map diagnostic
 rendering → suppression and bounded display (`PRE039`).
@@ -144,8 +149,24 @@ and diagnostic order follows the manifest. See [project-model.md](project-model.
 - Each open `.lsl` root has an independent analysis/configuration snapshot.
   Hover, definition and completion are scoped to that current root; there is no
   cross-file include navigation or workspace-wide symbol index.
-- Affected roots are reanalyzed in full. Incremental parsing/AST reuse is not
-  implemented.
+- Incremental **AST parsing** reuse is implemented (#151). A per-root, bounded
+  cache retains clean top-level items from the latest successful analysis and
+  moves them into the next AST when their exact prepared bytes, token boundaries
+  and parser options match; unchanged items skip parsing and span relocation.
+  Preprocessing, lexing, whole-program semantics, source mapping and the editor
+  index are always recomputed, so target/config/macro/include changes cannot
+  reuse stale results. The full-analysis fallback remains for misses,
+  invalidation, malformed/ambiguous regions, cancellation and budget eviction.
+- AST semantic analysis and editor indexing now share one parse product; the
+  previous second lex/parse for the symbol index is removed for the `ast` and
+  `compare` engines.
+- Architecture, invalidation matrix, memory budgets and benchmark evidence:
+  [`architecture/lsp-incremental-analysis.md`](architecture/lsp-incremental-analysis.md).
+  Release benchmark on the canonical host: `plain-300-functions` median ~13.23 ms
+  incremental vs ~14.01 ms full (~5.6% faster); a preprocessed include workload
+  was flat within noise. Parsing was skipped for ~362 items per plain revision.
+  End-to-end benefit is limited because semantics and index construction
+  dominate; no wall-clock threshold is enforced in CI.
 - The VS Code extension is in `editors/vscode`. It includes the production
   `vscode-languageclient` runtime dependency in its VSIX. The release package
   is installed from VSIX; Marketplace publishing is not configured.
