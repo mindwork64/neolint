@@ -2,7 +2,10 @@ pipeline {
     agent { label 'built-in' }
 
     options {
-        disableConcurrentBuilds(abortPrevious: true)
+        // Keep webhook-triggered builds serialized instead of aborting an active
+        // Pipeline. abortPrevious can interrupt CPS/ExecutorStep cleanup and
+        // leave subsequent builds waiting for the previous run indefinitely.
+        disableConcurrentBuilds()
         timeout(time: 90, unit: 'MINUTES')
         buildDiscarder(logRotator(numToKeepStr: '30', artifactNumToKeepStr: '30'))
     }
