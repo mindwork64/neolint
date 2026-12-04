@@ -37,8 +37,8 @@ pipeline {
                     rustdoc --version
                     node --version
                     npm --version
-                    node -e 'if (Number(process.versions.node.split(".")[0]) !== 24) process.exit(1)'
-                    npm --version | grep -Eq '^10\\.'
+                    node -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major !== 24 || minor < 15) process.exit(1)'
+                    npm --version | grep -Eq '^12\.'
                     python3 --version
                 '''
             }

@@ -38,11 +38,11 @@ For version tags discovered by the Multibranch job, it also builds the Linux CLI
 
 - uses system `rustup` with `CARGO_HOME` and `RUSTUP_HOME` under the Jenkins-owned home directory;
 - ensures stable Rust, rustfmt, Clippy, rustdoc and Rust 1.75.0 are installed;
-- requires Node.js 24.x (default `/opt/node24`, override with `NEOLINT_NODE_HOME`);
-- uses npm 10 / npx CLI launchers with Node 24 first on PATH. This avoids the current host-wide npm 11 configuration conflict;
+- requires Node.js 24.15 or newer within the 24.x line (default `/opt/node24`, override with `NEOLINT_NODE_HOME`);
+- uses the system npm 12 / npx 12 launchers with Node 24 first on `PATH`, so the npm CLI runs under the pinned Node runtime even if the system symlink targets another Node installation;
 - does not require system-wide package installation or root access.
 
-Override `NEOLINT_NPM_BIN` and `NEOLINT_NPX_BIN` if npm 10-compatible launchers are installed somewhere other than `/usr/local/bin/npm` and `/usr/local/bin/npx`. The bootstrap fails early if required tools are missing; it does not silently fall back to older Node versions.
+Override `NEOLINT_NPM_BIN` and `NEOLINT_NPX_BIN` if npm 12 / npx 12 launchers are installed somewhere other than `/usr/local/bin/npm` and `/usr/local/bin/npx`. The bootstrap verifies both launcher major versions and fails early if the required toolchain is missing; it does not silently fall back to another Node or npm version.
 
 Cargo's registry and git caches live under Jenkins `CARGO_HOME`. Build output remains in the per-build workspace to avoid collisions between separate Multibranch jobs.
 
