@@ -1,8 +1,9 @@
 # Publishing a NeoLint release
 
-Release publication is deliberately separated from ordinary CI. Pushing a
-version tag builds and validates release assets but does not publish a GitHub
-Release automatically.
+Release validation and publication are deliberately separated. Pushing a
+version tag starts Linux release validation on Jenkins. Windows release
+validation is dispatched manually and runs only on the Windows self-hosted
+runner. Neither build automatically publishes a GitHub Release.
 
 ## Current published baseline
 
@@ -10,8 +11,7 @@ NeoLint **v1.3.0** was published on 2026-11-29:
 [GitHub Release](https://github.com/mindwork64/neolint/releases/tag/v1.3.0).
 Its tag points to commit `39aba1088475a2bddb669cf32474e1e9c0759c61`.
 The six public assets are the Linux and Windows CLI/LSP archives, the VS Code
-VSIX, and one SHA-256 sidecar per package. The instructions below describe the
-repeatable process for a future release; do not move or overwrite `v1.3.0`.
+VSIX, and one SHA-256 sidecar per package. Do not move or overwrite v1.3.0.
 
 ## Prepare a version
 
@@ -26,13 +26,12 @@ repeatable process for a future release; do not move or overwrite `v1.3.0`.
    `CHANGELOG.md`.
 5. Check the README, installation guide, and extension instructions for version
    and asset-name consistency.
-6. Merge the reviewed release-preparation PR only after CI passes and Codex
-   review is clear.
+6. Merge the release-preparation PR only after the Linux Jenkins check passes.
 
-## Build and validate the assets
+## Build and validate release assets
 
 Create and push the matching version tag only after the preparation PR is
-merged and the release owner has explicitly authorized publication:
+merged and the release owner has explicitly authorized the release:
 
 ```sh
 git switch main
@@ -42,33 +41,43 @@ git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
 
-The tag-triggered workflow builds and validates:
+The Jenkins Multibranch Pipeline must have **tag discovery** enabled. The tag
+build validates the tag against Cargo's package version, builds the Linux CLI
+and LSP release binaries, runs both protocol/CLI smoke tests, creates the
+Linux archive and SHA-256 sidecar, copies the versioned VSIX and its checksum,
+and verifies the package contents. The assets are archived in the Jenkins
+build. Download the four Linux/VSIX files from that successful tag build.
 
-- Linux x86_64 archive containing `neolint`, `neolint-lsp`, project licenses,
-  generated Rust dependency notices, and separate vendored-data notices.
-- Windows x86_64 archive with the equivalent files.
-- VS Code extension VSIX, including the production `vscode-languageclient`
-  dependency and extension license files.
-- SHA-256 checksums for all three distributable packages.
+Pushing the tag also starts **Build Windows release artifact (self-hosted)**.
+It runs only on the `[self-hosted, Windows, X64]` runner. If that runner is
+offline, the job remains queued; there is no GitHub-hosted Windows fallback.
+After success, download the Windows ZIP and its SHA-256 sidecar from the run's
+artifact. A failed or interrupted run can be manually re-dispatched against
+the same tag.
 
-The validation job checks the tag/package version match, checksum integrity,
-archive contents, and VSIX runtime contents. A green run means the assets are
-ready; they are not yet attached to a public release.
+Before publication, verify all six files and checksums locally:
+
+- `neolint-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` and `.sha256`;
+- `neolint-vX.Y.Z-x86_64-pc-windows-msvc.zip` and `.sha256`;
+- `neolint-vscode-A.B.C.vsix` and `.sha256`.
+
+Do not publish if the tag versions disagree, an artifact is missing, a checksum
+fails, or either platform's package validation failed.
 
 ## Publish the GitHub Release
 
-After the tag-triggered workflow succeeds:
+Publication is manual so the build credentials remain read-only:
 
-1. Open **Actions → Release artifacts → Run workflow**.
-2. Select the same `vX.Y.Z` tag as the workflow ref.
-3. Set `publish` to `true` and start the workflow.
-4. Wait for the build and validation jobs to pass again. The publish job then
-   extracts the matching release section from `CHANGELOG.md` and creates the
-   GitHub Release with all archives, checksums, and the VSIX.
+1. Open **Releases → Draft a new release**.
+2. Select the same `vX.Y.Z` tag and use the matching `CHANGELOG.md` section for
+   the release notes.
+3. Attach the two platform archives, the VSIX and all three SHA-256 sidecars.
+4. Verify the six asset names and publish the release.
 
-The publish job refuses to overwrite an existing release. If a published
-release needs a correction, prepare a new version instead of replacing its
-assets in place.
+Do not replace an existing release. If a published release needs correction,
+prepare a new version instead of replacing its assets in place. The Jenkins
+GitHub App intentionally has Contents read-only permission and does not create
+or modify GitHub Releases.
 
 ## Scope
 

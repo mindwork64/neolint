@@ -15,7 +15,6 @@
 
 <p align="center">
   <a href="https://github.com/mindwork64/neolint/releases/latest"><img src="https://img.shields.io/github/v/release/mindwork64/neolint?style=flat-square&label=release" alt="Latest release"></a>
-  <a href="https://github.com/mindwork64/neolint/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/mindwork64/neolint/ci.yml?branch=main&style=flat-square&label=CI" alt="CI status"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.75%2B-orange?style=flat-square" alt="Rust 1.75 or newer"></a>
   <a href="https://github.com/mindwork64/neolint/blob/main/LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue?style=flat-square" alt="MIT or Apache 2.0"></a>
   <a href="https://github.com/mindwork64/neolint/releases"><img src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-lightgrey?style=flat-square" alt="Linux and Windows"></a>

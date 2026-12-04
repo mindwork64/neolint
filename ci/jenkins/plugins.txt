@@ -1,0 +1,4 @@
+# GitHub App-backed Checks API publishing for Multibranch Pipeline jobs.
+# Plugin Manager resolves and upgrades the required GitHub Branch Source, Checks API,
+# Pipeline: Groovy and Pipeline: Job dependencies automatically.
+github-checks:717.v107022b_fe5fb_

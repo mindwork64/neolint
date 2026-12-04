@@ -55,11 +55,18 @@ class DocumentationTests(unittest.TestCase):
         self.assertIn("The preprocessor dialect alone does not enable either extension", language)
 
     def test_release_workflow_names_both_supported_targets(self):
-        workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        self.assertIn("x86_64-unknown-linux-gnu", workflow)
-        self.assertIn("x86_64-pc-windows-msvc", workflow)
-        self.assertIn("workflow_dispatch", workflow)
-        self.assertIn("sha256", workflow.lower())
+        jenkinsfile = (ROOT / "Jenkinsfile").read_text()
+        linux_release = (ROOT / "ci/jenkins/build-linux-release.sh").read_text()
+        windows = (ROOT / ".github/workflows/windows-release-build.yml").read_text()
+        self.assertIn("x86_64-unknown-linux-gnu", linux_release)
+        self.assertIn("buildingTag()", jenkinsfile)
+        self.assertIn("x86_64-pc-windows-msvc", windows)
+        self.assertIn('tags:', windows)
+        self.assertIn('"v*"', windows)
+        self.assertIn("workflow_dispatch", windows)
+        self.assertIn("runs-on: [self-hosted, Windows, X64]", windows)
+        self.assertNotIn("windows-latest", windows)
+        self.assertNotIn("ubuntu-latest", windows)
 
 
     def test_project_dual_license_metadata_and_files(self):
@@ -116,7 +123,10 @@ class DocumentationTests(unittest.TestCase):
         self.assertIn('result["serverInfo"].get("version")', smoke)
 
     def test_release_artifacts_include_cli_lsp_licenses_and_vsix(self):
-        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        jenkinsfile = (ROOT / "Jenkinsfile").read_text()
+        windows = (ROOT / ".github/workflows/windows-release-build.yml").read_text()
+        linux_release = (ROOT / "ci/jenkins/build-linux-release.sh").read_text()
+        workflow = jenkinsfile + "\\n" + linux_release + "\\n" + windows
         for required in (
             "--features lsp --bin neolint-lsp",
             "release-smoke-lsp.py",
@@ -127,14 +137,17 @@ class DocumentationTests(unittest.TestCase):
             "THIRD-PARTY-NOTICES.md",
             "generate-third-party-notices.py",
             "neolint-vscode-0.2.0.vsix",
-            "sha256sum -c",
+            "sha256sum --check",
+            "Get-FileHash -Algorithm SHA256",
+            "archiveArtifacts",
+            "verify_release_archives",
         ):
             self.assertIn(required, workflow)
         package = (ROOT / "editors/vscode/package.json").read_text()
         self.assertIn('"version": "0.2.0"', package)
         self.assertIn('"@vscode/vsce": "4.1.1"', package)
         self.assertIn('"package": "npm run compile && vsce package"', package)
-        self.assertIn('"minimatch": "11.0.1"', package)
+        self.assertIn('"minimatch": "11.0.10"', package)
         vscodeignore = (ROOT / "editors/vscode/.vscodeignore").read_text()
         self.assertNotIn("node_modules/**", vscodeignore)
         self.assertTrue((ROOT / "scripts/verify_vsix.py").is_file())
@@ -144,8 +157,8 @@ class DocumentationTests(unittest.TestCase):
         release_guide = (ROOT / "docs/releasing.md").read_text()
         self.assertIn("publish", release_guide)
         self.assertIn("git push origin vX.Y.Z", release_guide)
-        self.assertIn("workflow_dispatch", workflow)
-        self.assertIn("GH_TOKEN: ${{ github.token }}", workflow)
+        self.assertIn("workflow_dispatch", windows)
+        self.assertNotIn("GH_TOKEN: ${{ github.token }}", windows)
         self.assertIn("extension/LICENSE.txt", (ROOT / "scripts/verify_vsix.py").read_text())
 
 
