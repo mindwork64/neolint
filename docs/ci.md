@@ -55,7 +55,15 @@ The required GitHub Checks plugin is listed in `ci/jenkins/plugins.txt`. Its dep
 - GitHub Branch Source;
 - compatible Pipeline: Groovy and Pipeline: Job dependencies.
 
-The controller is Jenkins 2.580.3. It satisfies the current GitHub Checks plugin minimum core version. The currently installed Checks API and GitHub Branch Source versions are older than the GitHub Checks plugin's dependency requirements, so use Plugin Manager to install the pinned plugin and resolve/upgrade dependencies. Restart Jenkins after the plugin update.
+The controller is Jenkins 2.580.3. The active Jenkins home already contains the required compatible plugin set (verified 2026-12-04):
+
+- GitHub Checks `717.v107022b_fe5fb_`;
+- Checks API `441.v54e82638ca_71`;
+- GitHub Branch Source `1986.v801e40614d00`;
+- Pipeline: Groovy `4403.v471713a_cea_19`;
+- Pipeline: Job `1624.ve973eb_34e031`.
+
+No GitHub Checks plugin installation or dependency upgrade is currently pending. `ci/jenkins/plugins.txt` pins the GitHub Checks version for reproducible setup on another controller.
 
 ## GitHub App and credential
 
@@ -69,23 +77,21 @@ The confirmed GitHub App is `mindwork64-jenkins-ci`:
 
 The permissions and webhook/event configuration have been confirmed. The App ID alone is not a Jenkins credential: Jenkins also requires the App's PKCS#8 private key.
 
-Create a **global Jenkins credential**:
+The live Jenkins controller already has the required global native GitHub App credential:
 
-1. Open **Manage Jenkins → Credentials → System → Global credentials → Add Credentials**.
-2. Select **Kind: GitHub App**.
-3. Set ID to `neolint-github-app`.
-4. Set App ID to `5996675`.
-5. Paste the converted PKCS#8 PEM private key into **Key**.
-6. For the all-repositories installation, use the repository access strategy that allows the inferred `mindwork64` owner repositories.
+- Credential ID: `github-app-mindwork64`;
+- Kind: **GitHub App** (`GitHubAppCredentials`);
+- App ID: `5996675`;
+- PKCS#8 private key: configured in Jenkins Credentials.
 
-Do not reuse the existing generic `github-token` username/password PAT credential. Do not put the private key, webhook secret or installation token in this repository.
+Use this existing credential for GitHub Branch Source. The generic `github-token` username/password PAT credential is not a substitute. Never put the private key, webhook secret or installation token in this repository. When reproducing the setup on another Jenkins controller, create an equivalent global **GitHub App** credential and use its actual ID in the Organization Folder configuration.
 
 ## GitHub Organization Folder
 
-Use one **GitHub Organization Folder** named `mindwork64`, with the GitHub owner set to `mindwork64` and the `neolint-github-app` credential:
+Use one **GitHub Organization Folder** named `mindwork64`, with the GitHub owner set to `mindwork64` and the existing `github-app-mindwork64` credential:
 
 1. Create **New Item → GitHub Organization Folder** and name it `mindwork64`.
-2. Select the GitHub App credential `neolint-github-app` as the scan credential.
+2. Select the GitHub App credential `github-app-mindwork64` as the scan credential.
 3. Configure repository discovery for all repositories accessible to the App; do not hard-code a static repository allowlist.
 4. Set the repository scan to webhook-driven. A periodic scan may remain as a low-frequency reconciliation fallback.
 5. Ensure child Multibranch projects discover the default branch and origin pull requests. Disable fork PR discovery unless it is explicitly needed and a separate untrusted-code policy is configured.
@@ -103,7 +109,7 @@ After the first successful result, configure branch protection on NeoLint's `mai
 
 ## Migration and safe cutover
 
-The repository pipeline is prepared, but the live Jenkins integration still needs the GitHub Checks plugin upgrade, the native App credential and the Organization Folder. Until Jenkins has published a successful `NeoLint / Linux CI` check on an actual PR head SHA, do not disable the existing protection requirement or merge the workflow cutover.
+The live controller already has the GitHub Checks plugin and the native App credential `github-app-mindwork64`. The remaining Jenkins setup item is the GitHub Organization Folder `mindwork64` and its discovered NeoLint Multibranch child job. As of 2026-12-04, that folder/job is not present and PR #160 has no Check Run on its head SHA. Until Jenkins publishes a successful `NeoLint / Linux CI` check on an actual PR head SHA, do not disable the existing protection requirement or merge the workflow cutover.
 
 This branch removes the old GitHub-hosted Linux CI workflow. On its migration PR, the base branch's existing workflow remains eligible to run; after merge, Jenkins becomes the only automatic Linux quality gate.
 
