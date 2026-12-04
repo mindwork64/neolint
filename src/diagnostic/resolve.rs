@@ -509,9 +509,14 @@ mod tests {
             "fixable",
             span(start, end),
         )
-        .with_fix(fix);
+        .with_fix(fix.clone())
+        .with_fix(PreparedFix::new(
+            "second fix",
+            crate::fix::FixSafety::Safe,
+            fix.edits.clone(),
+        ));
         let rendered = RenderedDiagnostic::from_prepared(diagnostic, prepared).unwrap();
-        assert_eq!(rendered.fixes().len(), 1);
+        assert_eq!(rendered.fixes().len(), 2);
         assert_eq!(rendered.fixes()[0].edits.len(), 2);
         assert_eq!(rendered.fixes()[0].edits[0].source, unit.root().unwrap());
 
