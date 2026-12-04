@@ -5,6 +5,9 @@
 //! [`crate::source::AnalysisUnit::analyze_with_config`], the same configured entry point used
 //! by library consumers.
 
+mod incremental;
+
+use crate::ast::reuse::ReuseSource;
 use crate::ast::{AssignmentOperator, ExpressionKind, Statement, StatementKind, TopLevel};
 use crate::ast_semantic::scopes::{type_name, ScopeTree, Symbol, SymbolKind};
 use crate::builtins::{self, Signature};
@@ -16,9 +19,12 @@ use crate::pipeline::{AnalysisRun, CancellableSetupError};
 use crate::preprocessor::PreprocessSettings;
 use crate::project::ProjectManifest;
 use crate::source::manager::{normalize_lexical_path, normalize_local_path};
-use crate::source::unit::CancellableAnalysisError;
+use crate::source::unit::{AstAnalysisProduct, CancellableAnalysisError};
 use crate::source::{SourceFile, SourceFileKind, SourceSpan};
 use crossbeam_channel::{select, Receiver, Sender};
+use incremental::{
+    incremental_ast_reuse_enabled, log_analysis, AstCacheEnvironment, IncrementalAstCache,
+};
 use lsp_server::{Connection, Message, Notification, Response, ResponseError};
 use lsp_types::{
     CodeAction, CodeActionKind, CodeActionOptions, CodeActionOrCommand, CodeActionParams,
@@ -342,6 +348,8 @@ struct AnalyzedDocument {
     dependencies: HashSet<PathBuf>,
     dependencies_complete: bool,
     symbols: Arc<ScriptSymbolIndex>,
+    /// AST parse product, retained only by the incremental LSP path.
+    parse: Option<AstAnalysisProduct>,
 }
 
 struct CachedScriptSymbols {
@@ -350,6 +358,7 @@ struct CachedScriptSymbols {
     index: Arc<ScriptSymbolIndex>,
 }
 
+#[derive(Debug, PartialEq)]
 struct ScriptSymbolIndex {
     /// Identifier occurrences mapped back to the open root buffer. Building
     /// these from the prepared AST keeps inactive preprocessor branches out of
@@ -374,6 +383,7 @@ struct ScriptSymbolIndex {
     quick_fix_targets: HashMap<(usize, usize), Span>,
 }
 
+#[derive(Debug, PartialEq)]
 struct SymbolOccurrence {
     span: Span,
     hover: String,
@@ -391,6 +401,9 @@ struct PendingAnalyses {
     order: VecDeque<Url>,
     running: Option<RunningAnalysis>,
     stopped: bool,
+    /// Roots closed since the worker last drained this list; their cache state
+    /// must be dropped.
+    closed: Vec<Url>,
 }
 
 /// A single background worker with a latest-task-per-root pending queue.
@@ -448,6 +461,7 @@ impl AnalysisWorker {
         let mut pending = lock.lock().expect("analysis queue mutex poisoned");
         pending.tasks.remove(root_uri);
         pending.order.retain(|uri| uri != root_uri);
+        pending.closed.push(root_uri.clone());
         if let Some(running) = &pending.running {
             if &running.root_uri == root_uri {
                 running.cancellation.cancel();
@@ -608,6 +622,7 @@ fn analysis_worker_loop(
     pending: Arc<(Mutex<PendingAnalyses>, Condvar)>,
     result_sender: Sender<AnalysisResult>,
 ) {
+    let mut incremental = IncrementalAstCache::default();
     loop {
         let (task, cancellation) = {
             let (lock, ready) = &*pending;
@@ -615,6 +630,11 @@ fn analysis_worker_loop(
             loop {
                 if queue.stopped {
                     return;
+                }
+                if !queue.closed.is_empty() {
+                    for uri in std::mem::take(&mut queue.closed) {
+                        incremental.close_root(&uri);
+                    }
                 }
                 if let Some(uri) = queue.order.pop_front() {
                     if let Some(task) = queue.tasks.remove(&uri) {
@@ -631,7 +651,12 @@ fn analysis_worker_loop(
             }
         };
 
-        let result = analyze_document(
+        let reuse_enabled = incremental_ast_reuse_enabled();
+        let environment = AstCacheEnvironment::from_config(&task.config);
+        let mut reuse = reuse_enabled
+            .then(|| incremental.checkout(&task.root_uri, &environment))
+            .flatten();
+        let result = analyze_document_with_reuse(
             &task.root_uri,
             task.documents
                 .get(&task.root_uri)
@@ -639,6 +664,8 @@ fn analysis_worker_loop(
             &task.config,
             task.documents.as_ref(),
             &cancellation,
+            reuse.as_mut().and_then(Arc::get_mut),
+            reuse_enabled,
         );
         let was_cancelled =
             cancellation.is_cancelled() || matches!(result, Err(AnalyzeDocumentError::Cancelled));
@@ -651,6 +678,21 @@ fn analysis_worker_loop(
         if was_cancelled {
             continue;
         }
+        let result = match result {
+            Ok(mut analysis) => {
+                if let Some(product) = analysis.parse.take() {
+                    if reuse_enabled {
+                        let stats = product.stats;
+                        if let Some(source) = product.source {
+                            incremental.store(&task.root_uri, environment, source, stats);
+                        }
+                        log_analysis(&task.root_uri, stats, &incremental);
+                    }
+                }
+                Ok(analysis)
+            }
+            Err(error) => Err(error),
+        };
         let (mut dependencies, dependencies_complete, diagnostics, symbols) = match result {
             Ok(analysis) => (
                 analysis.dependencies,
@@ -1327,12 +1369,34 @@ impl From<String> for AnalyzeDocumentError {
     }
 }
 
+#[allow(dead_code)] // Used by the LSP unit tests and the non-incremental path.
 fn analyze_document(
     root_uri: &Url,
     document: &DocumentState,
     config: &LintConfig,
     open_documents: &HashMap<Url, DocumentState>,
     cancellation: &AnalysisCancellationToken,
+) -> Result<AnalyzedDocument, AnalyzeDocumentError> {
+    analyze_document_with_reuse(
+        root_uri,
+        document,
+        config,
+        open_documents,
+        cancellation,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_document_with_reuse(
+    root_uri: &Url,
+    document: &DocumentState,
+    config: &LintConfig,
+    open_documents: &HashMap<Url, DocumentState>,
+    cancellation: &AnalysisCancellationToken,
+    reuse: Option<&mut ReuseSource>,
+    retain_fragments: bool,
 ) -> Result<AnalyzedDocument, AnalyzeDocumentError> {
     if cancellation.is_cancelled() {
         return Err(AnalyzeDocumentError::Cancelled);
@@ -1392,14 +1456,23 @@ fn analyze_document(
     let unit = run
         .unit(unit_index)
         .ok_or_else(|| "analysis unit disappeared after construction".to_owned())?;
-    let analysis = unit
-        .analyze_with_config_cancellable(config, &EngineAnalysisOptions::default(), cancellation)
+    let prepared = unit.prepared_source();
+    let output = unit
+        .analyze_with_config_cancellable_with_ast(
+            config,
+            &EngineAnalysisOptions::default(),
+            cancellation,
+            reuse,
+            retain_fragments,
+        )
         .map_err(|error| match error {
             CancellableAnalysisError::Cancelled => AnalyzeDocumentError::Cancelled,
             CancellableAnalysisError::Analysis(error) => {
                 AnalyzeDocumentError::Failure(error.to_string())
             }
         })?;
+    let analysis = output.analysis;
+    let ast_product = output.ast;
 
     let dependencies = source_dependencies(
         root_uri,
@@ -1488,28 +1561,38 @@ fn analyze_document(
     if cancellation.is_cancelled() {
         return Err(AnalyzeDocumentError::Cancelled);
     }
-    let prepared = unit.prepared_source();
-    let (symbol_source, parser_options) = prepared.map_or(
-        (document.text.as_ref(), crate::ast::AstParseOptions::lsl()),
-        |prepared| {
-            (
-                prepared.text(),
-                crate::ast::AstParseOptions::from_flags(
-                    prepared.switches_enabled(),
-                    prepared.lazy_lists_enabled(),
-                ),
-            )
-        },
-    );
     let symbols = Arc::new(
-        build_script_symbol_index(
-            symbol_source,
-            config,
-            parser_options,
-            cancellation,
-            prepared,
-            root_source,
-        )
+        match &ast_product {
+            Some(product) => build_symbol_index_for_ast(
+                &product.ast,
+                config,
+                prepared,
+                root_source,
+                cancellation,
+            ),
+            None => {
+                let (symbol_source, parser_options) = prepared.map_or(
+                    (document.text.as_ref(), crate::ast::AstParseOptions::lsl()),
+                    |prepared| {
+                        (
+                            prepared.text(),
+                            crate::ast::AstParseOptions::from_flags(
+                                prepared.switches_enabled(),
+                                prepared.lazy_lists_enabled(),
+                            ),
+                        )
+                    },
+                );
+                build_script_symbol_index(
+                    symbol_source,
+                    config,
+                    parser_options,
+                    cancellation,
+                    prepared,
+                    root_source,
+                )
+            }
+        }
         .ok_or(AnalyzeDocumentError::Cancelled)?,
     );
     if cancellation.is_cancelled() {
@@ -1520,6 +1603,7 @@ fn analyze_document(
         dependencies,
         dependencies_complete,
         symbols,
+        parse: ast_product,
     })
 }
 
@@ -1538,12 +1622,23 @@ fn build_script_symbol_index(
     let (tokens, _) = crate::lexer::lex_cancellable(source, cancellation)?;
     let (ast, _) =
         crate::ast::parse_ast_with_options_cancellable(&tokens, parser_options, cancellation)?;
+    build_symbol_index_for_ast(&ast, config, prepared, root_source, cancellation)
+}
+
+/// Build the editor index from an AST the caller already parsed.
+fn build_symbol_index_for_ast(
+    ast: &crate::ast::Ast,
+    config: &LintConfig,
+    prepared: Option<&crate::preprocessor::PreparedSource>,
+    root_source: Option<crate::source::SourceId>,
+    cancellation: &AnalysisCancellationToken,
+) -> Option<ScriptSymbolIndex> {
     let scopes = ScopeTree::build_with_catalog(
-        &ast,
+        ast,
         builtins::catalog_for_target(config.target()),
         config.target(),
     );
-    let facts = crate::ast_semantic::expressions::collect_facts(&ast, &scopes);
+    let facts = crate::ast_semantic::expressions::collect_facts(ast, &scopes);
     let mut function_signatures = HashMap::new();
     let mut function_snippets = HashMap::new();
     let mut function_plain_calls = HashMap::new();
@@ -1711,8 +1806,12 @@ fn build_script_symbol_index(
             scope_ranges.push(((mapped.start, mapped.end), scope));
         }
     }
+    // `ScopeTree::scope_ranges` walks hash maps, so normalize the order before
+    // exposing it to the editor. This keeps the index deterministic across
+    // analyses and identical between incremental and full parses.
+    scope_ranges.sort_by_key(|((start, end), _)| (*start, *end));
     let mut quick_fix_targets = HashMap::new();
-    for (operator_span, expression_span) in collect_sem041_assignment_spans(&ast, cancellation)? {
+    for (operator_span, expression_span) in collect_sem041_assignment_spans(ast, cancellation)? {
         if cancellation.is_cancelled() {
             return None;
         }
@@ -3353,6 +3452,7 @@ mod tests {
                 cancellation: AnalysisCancellationToken::new(),
             }),
             stopped: false,
+            closed: Vec::new(),
         };
 
         assert_eq!(
@@ -4072,5 +4172,413 @@ mod tests {
         assert!(!is_lsl_document(
             &Url::parse("untitled:script.lsl").unwrap()
         ));
+    }
+
+    fn temp_root(prefix: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("neolint-lsp-{prefix}-{unique}"));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn document_at(_uri: &Url, text: &str, version: i32, revision: u64) -> DocumentState {
+        DocumentState {
+            text: Arc::from(text),
+            version,
+            revision,
+        }
+    }
+
+    fn incremental_analysis(
+        cache: &mut IncrementalAstCache,
+        uri: &Url,
+        documents: &HashMap<Url, DocumentState>,
+        config: &LintConfig,
+    ) -> (AnalyzedDocument, crate::ast::reuse::AstReuseStats) {
+        let environment = AstCacheEnvironment::from_config(config);
+        let mut reuse = cache.checkout(uri, &environment);
+        let document = documents.get(uri).expect("root document");
+        let mut analysis = analyze_document_with_reuse(
+            uri,
+            document,
+            config,
+            documents,
+            &AnalysisCancellationToken::new(),
+            reuse.as_mut().and_then(Arc::get_mut),
+            true,
+        )
+        .expect("incremental analysis");
+        let stats = analysis
+            .parse
+            .as_ref()
+            .map_or_else(Default::default, |product| product.stats);
+        if let Some(product) = analysis.parse.take() {
+            if let Some(source) = product.source {
+                cache.store(uri, environment, source, product.stats);
+            }
+        }
+        (analysis, stats)
+    }
+
+    fn full_analysis(
+        uri: &Url,
+        documents: &HashMap<Url, DocumentState>,
+        config: &LintConfig,
+    ) -> AnalyzedDocument {
+        analyze_document_with_reuse(
+            uri,
+            documents.get(uri).expect("root document"),
+            config,
+            documents,
+            &AnalysisCancellationToken::new(),
+            None,
+            false,
+        )
+        .expect("full analysis")
+    }
+
+    fn assert_index_equivalent(actual: &ScriptSymbolIndex, expected: &ScriptSymbolIndex) {
+        assert_eq!(
+            actual.occurrences, expected.occurrences,
+            "occurrences differ"
+        );
+        assert_eq!(
+            actual.scope_ranges, expected.scope_ranges,
+            "scope ranges differ"
+        );
+        assert_eq!(
+            actual.symbol_declaration_starts, expected.symbol_declaration_starts,
+            "declaration starts differ"
+        );
+        assert_eq!(
+            actual.function_signatures, expected.function_signatures,
+            "function signatures differ"
+        );
+        assert_eq!(
+            actual.function_snippets, expected.function_snippets,
+            "function snippets differ"
+        );
+        assert_eq!(
+            actual.function_plain_calls, expected.function_plain_calls,
+            "plain calls differ"
+        );
+        assert_eq!(
+            actual.quick_fix_targets, expected.quick_fix_targets,
+            "quick-fix targets differ"
+        );
+        assert!(
+            actual.scope_tree == expected.scope_tree,
+            "scope tree differs"
+        );
+    }
+
+    fn assert_analysis_equivalent(actual: &AnalyzedDocument, expected: &AnalyzedDocument) {
+        assert_eq!(actual.diagnostics, expected.diagnostics);
+        assert_eq!(actual.dependencies, expected.dependencies);
+        assert_eq!(actual.dependencies_complete, expected.dependencies_complete);
+        assert_index_equivalent(&actual.symbols, &expected.symbols);
+    }
+
+    fn state_for_analysis(
+        uri: &Url,
+        document: &DocumentState,
+        analysis: &AnalyzedDocument,
+    ) -> ServerState {
+        ServerState {
+            workspace_folders: Vec::new(),
+            known_workspace_folders: HashSet::new(),
+            config_path: None,
+            configuration_errors_by_root: HashMap::new(),
+            documents: Arc::new(HashMap::from([(uri.clone(), document.clone())])),
+            published_by_root: HashMap::new(),
+            symbols_by_root: HashMap::from([(
+                uri.clone(),
+                CachedScriptSymbols {
+                    version: document.version,
+                    revision: document.revision,
+                    index: Arc::clone(&analysis.symbols),
+                },
+            )]),
+            dependencies_by_root: HashMap::new(),
+            dependency_tracking_incomplete_by_root: HashSet::new(),
+            next_revision: 1,
+            workspace_revision: 0,
+        }
+    }
+
+    fn editor_digest(uri: &Url, document: &DocumentState, analysis: &AnalyzedDocument) -> String {
+        let state = state_for_analysis(uri, document, analysis);
+        let mut digest = Vec::new();
+        for occurrence in analysis.symbols.occurrences.iter().take(8) {
+            let offset = occurrence.span.start;
+            let Ok(position) = offset_to_position(&document.text, offset) else {
+                continue;
+            };
+            let params = TextDocumentPositionParams {
+                text_document: lsp_types::TextDocumentIdentifier { uri: uri.clone() },
+                position,
+            };
+            digest.push(json!(hover_at(&state, &params)));
+            digest.push(json!(definition_at(&state, &params)));
+            digest.push(json!(completion_at(&state, &params, true)));
+        }
+        for ((start, end), _) in analysis.symbols.quick_fix_targets.iter().take(4) {
+            let (Ok(start), Ok(end)) = (
+                offset_to_position(&document.text, *start),
+                offset_to_position(&document.text, *end),
+            ) else {
+                continue;
+            };
+            let diagnostic = LspDiagnostic {
+                range: Range::new(start, end),
+                severity: Some(DiagnosticSeverity::WARNING),
+                code: Some(lsp_types::NumberOrString::String("SEM041".to_owned())),
+                source: Some(SERVER_NAME.to_owned()),
+                message: "bare assignment in condition".to_owned(),
+                ..Default::default()
+            };
+            let params = CodeActionParams {
+                text_document: lsp_types::TextDocumentIdentifier { uri: uri.clone() },
+                range: Range::new(start, end),
+                context: lsp_types::CodeActionContext {
+                    diagnostics: vec![diagnostic],
+                    ..Default::default()
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            };
+            digest.push(json!(code_actions_at(&state, &params, true, true, true)));
+        }
+        serde_json::to_string(&digest).unwrap()
+    }
+
+    #[test]
+    fn incremental_ast_reuse_matches_full_analysis_across_edits() {
+        let root = temp_root("incremental-edits");
+        let uri = Url::from_file_path(root.join("main.lsl")).unwrap();
+        let mut cache = IncrementalAstCache::default();
+        let config = LintConfig::default();
+        let revisions = [
+            "integer counter;\ninteger threshold = 2;\n\ninteger bump(integer value) { return value + 1; }\n\nstring label() { return \"value\"; }\n\ndefault {\n    state_entry() {\n        counter = bump(counter);\n        llSetText(label(), <1.0, 1.0, 1.0>, 1.0);\n    }\n}\n",
+            "integer counter;\ninteger threshold = 2;\n\ninteger bump(integer value) { return value + counter; }\n\nstring label() { return \"value\"; }\n\ndefault {\n    state_entry() {\n        counter = bump(counter);\n        llSetText(label(), <1.0, 1.0, 1.0>, 1.0);\n    }\n}\n",
+            "integer counter;\ninteger threshold = 2;\ninteger extra;\n\ninteger bump(integer value) { return value + counter; }\n\nstring label() { return \"value\"; }\n\ndefault {\n    state_entry() {\n        counter = bump(counter);\n        llSetText(label(), <1.0, 1.0, 1.0>, 1.0);\n    }\n}\n",
+            "integer counter;\ninteger threshold = 2;\ninteger extra;\n\ninteger bump(integer value) { return value + counter; }\n\nstring label() { return \"value\"; }\n\ninteger helper(integer value) { return value; }\n\ndefault {\n    state_entry() {\n        counter = helper(bump(counter));\n        llSetText(label(), <1.0, 1.0, 1.0>, 1.0);\n    }\n}\n",
+            "integer counter;\ninteger threshold = 2;\ninteger extra;\n\ninteger bump(integer value) { return value + ; }\n\nstring label() { return \"value\"; }\n\ninteger helper(integer value) { return value; }\n\ndefault {\n    state_entry() {\n        counter = helper(bump(counter));\n        llSetText(label(), <1.0, 1.0, 1.0>, 1.0);\n    }\n}\n",
+            "integer counter;\ninteger threshold = 2;\ninteger extra;\n\ninteger bump(integer value) { return value * counter; }\n\nstring label() { return \"label\"; }\n\ndefault {\n    state_entry() {\n        counter = helper(bump(counter));\n        llSetText(label(), <1.0, 1.0, 1.0>, 1.0);\n    }\n}\n",
+            "integer total_counter;\ninteger threshold = 2;\ninteger extra;\n\ninteger bump(integer value) { integer doubled = value * 2; return doubled + total_counter; }\n\nstring label() { return \"label\"; }\n\ndefault {\n    state_entry() {\n        integer local = bump(total_counter);\n        total_counter = local;\n        llSetText(label(), <1.0, 1.0, 1.0>, 1.0);\n    }\n}\n\nstate idle {\n    state_entry() { total_counter = 0; }\n}\n",
+            "integer total_counter;\ninteger threshold = 2;\n\ninteger bump(integer value) { integer doubled = value * 2; return doubled + total_counter; }\n\ndefault {\n    state_entry() {\n        integer local = bump(total_counter);\n        total_counter = local;\n    }\n}\n",
+        ];
+        for (index, text) in revisions.iter().enumerate() {
+            let documents = HashMap::from([(
+                uri.clone(),
+                document_at(&uri, text, (index + 1) as i32, (index + 1) as u64),
+            )]);
+            let (incremental, stats) = incremental_analysis(&mut cache, &uri, &documents, &config);
+            let full = full_analysis(&uri, &documents, &config);
+            assert_analysis_equivalent(&incremental, &full);
+            assert!(
+                editor_digest(&uri, documents.get(&uri).unwrap(), &incremental)
+                    == editor_digest(&uri, documents.get(&uri).unwrap(), &full),
+                "editor behaviour differed at revision {index}"
+            );
+            if (1..=3).contains(&index) {
+                assert!(
+                    stats.fragments_reused > 0,
+                    "revision {index} should reuse unchanged top-level items: {:?}",
+                    stats
+                );
+            }
+            assert!(cache.retained_entries() <= 1);
+            assert!(
+                cache.retained_fragments() <= incremental::MAX_FRAGMENTS_PER_ROOT,
+                "fragment count must stay bounded"
+            );
+        }
+        assert!(cache.stats().hits >= 4);
+        documents_forget(&mut cache, &uri);
+        assert_eq!(cache.retained_entries(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn documents_forget(cache: &mut IncrementalAstCache, uri: &Url) {
+        cache.close_root(uri);
+    }
+
+    #[test]
+    fn incremental_ast_reuse_relocates_fragments_after_line_insertions() {
+        let root = temp_root("incremental-shift");
+        let uri = Url::from_file_path(root.join("main.lsl")).unwrap();
+        let mut cache = IncrementalAstCache::default();
+        let config = LintConfig::default();
+        let base = "integer counter;\n\ninteger bump(integer value) { return value + counter; }\n\ndefault {\n    state_entry() { counter = bump(1); }\n}\n";
+        let documents = HashMap::from([(uri.clone(), document_at(&uri, base, 1, 1))]);
+        incremental_analysis(&mut cache, &uri, &documents, &config);
+
+        // Insert lines before every retained item without changing them.
+        let shifted = format!("// header\n// description\n\ninteger seeded = 0;\n\n{base}");
+        let documents = HashMap::from([(uri.clone(), document_at(&uri, &shifted, 2, 2))]);
+        let (incremental, stats) = incremental_analysis(&mut cache, &uri, &documents, &config);
+        let full = full_analysis(&uri, &documents, &config);
+        assert_analysis_equivalent(&incremental, &full);
+        assert!(
+            stats.fragments_reused >= 3,
+            "shifted unchanged items should be relocated and reused: {:?}",
+            stats
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incremental_ast_reuse_matches_full_analysis_with_includes_and_macros() {
+        let root = temp_root("incremental-includes");
+        let includes = root.join("includes");
+        fs::create_dir_all(&includes).unwrap();
+        let root_path = root.join("main.lsl");
+        let include_path = includes.join("shared.inc");
+        let root_uri = Url::from_file_path(&root_path).unwrap();
+        let include_uri = Url::from_file_path(&include_path).unwrap();
+
+        let mut config = LintConfig::default();
+        config.set_preprocess(true);
+        config.set_include_dirs(vec![includes.clone()]);
+
+        let root_text = "#include \"shared.inc\"\n\ninteger local() { return SHARED_VALUE; }\n\ndefault { state_entry() { llOwnerSay((string)local()); } }\n";
+        let versions = [
+            "#define SHARED_VALUE 1\ninteger shared_counter;\n",
+            "#define SHARED_VALUE 2\ninteger shared_counter;\n",
+            "#define SHARED_VALUE 2\ninteger shared_counter;\ninteger added;\n",
+            "#define SHARED_VALUE 3\ninteger added;\n",
+        ];
+        let mut cache = IncrementalAstCache::default();
+        for (index, include_text) in versions.iter().enumerate() {
+            // The included buffer is unsaved and supplied only as an overlay, so
+            // the analysis must use the current overlay rather than disk text.
+            fs::write(&include_path, "#define SHARED_VALUE 0\n").unwrap();
+            let documents = HashMap::from([
+                (root_uri.clone(), document_at(&root_uri, root_text, 1, 1)),
+                (
+                    include_uri.clone(),
+                    document_at(&include_uri, include_text, 1, (index + 1) as u64),
+                ),
+            ]);
+            let (incremental, _) = incremental_analysis(&mut cache, &root_uri, &documents, &config);
+            let full = full_analysis(&root_uri, &documents, &config);
+            assert_analysis_equivalent(&incremental, &full);
+            assert_eq!(incremental.dependencies, full.dependencies);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incremental_ast_reuse_recomputes_target_and_rule_configuration() {
+        let root = temp_root("incremental-config");
+        let uri = Url::from_file_path(root.join("main.lsl")).unwrap();
+        let mut cache = IncrementalAstCache::default();
+        let text = "integer value = 0;\n\ndefault { state_entry() { if (value = 1) { llOwnerSay((string)value); } } }\n";
+        let documents = HashMap::from([(uri.clone(), document_at(&uri, text, 1, 1))]);
+        let base = LintConfig::default();
+        incremental_analysis(&mut cache, &uri, &documents, &base);
+
+        let mut configured = LintConfig::default();
+        configured.set_target(crate::target::TargetProfile::parse("opensim-yengine").unwrap());
+        configured.set_severity("SEM041", Severity::Error).unwrap();
+        let (incremental, stats) = incremental_analysis(&mut cache, &uri, &documents, &configured);
+        let full = full_analysis(&uri, &documents, &configured);
+        assert_analysis_equivalent(&incremental, &full);
+        // The AST did not change, so fragments may be reused; target-dependent
+        // semantics and the editor index were still recomputed.
+        let _ = stats;
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incremental_ast_reuse_preserves_legacy_and_compare_output() {
+        let root = temp_root("incremental-engines");
+        let uri = Url::from_file_path(root.join("main.lsl")).unwrap();
+        let text = "integer counter;\ninteger bump(integer value) { return value + 1; }\ndefault {\n state_entry() { counter = bump(counter); llSetText(\"x\", <1,1,1>, 1.0); }\n}\n";
+        for engine in [
+            AnalysisEngine::Legacy,
+            AnalysisEngine::Ast,
+            AnalysisEngine::Compare,
+        ] {
+            let mut cache = IncrementalAstCache::default();
+            let mut config = LintConfig::default();
+            config.set_engine(engine);
+            for revision in 1..=3 {
+                let revised = format!("{text}// revision {revision}\n");
+                let documents = HashMap::from([(
+                    uri.clone(),
+                    document_at(&uri, &revised, revision, revision as u64),
+                )]);
+                let (incremental, _) = incremental_analysis(&mut cache, &uri, &documents, &config);
+                let full = full_analysis(&uri, &documents, &config);
+                assert_analysis_equivalent(&incremental, &full);
+                assert!(
+                    incremental.symbols.occurrences == full.symbols.occurrences,
+                    "editor occurrences differ for {engine:?}"
+                );
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incremental_ast_reuse_invalidates_when_firestorm_gates_change() {
+        let root = temp_root("incremental-gates");
+        let uri = Url::from_file_path(root.join("main.lsl")).unwrap();
+        let mut cache = IncrementalAstCache::default();
+        let mut firestorm = LintConfig::default();
+        firestorm.set_preprocess(true);
+        firestorm.set_dialect(crate::preprocessor::PreprocessDialect::Firestorm);
+
+        // `#define USE_SWITCHES` latches the Firestorm switch parser gate even
+        // though the LSP configuration is unchanged.
+        let with_gate = "#define USE_SWITCHES\ninteger value = 1;\n\ndefault { state_entry() { switch(value) { case 1: value = 2; } } }\n";
+        let without_gate = "integer value = 1;\n\ndefault { state_entry() { switch(value) { case 1: value = 2; } } }\n";
+        for (revision, text) in [(1u64, with_gate), (2, without_gate), (3, with_gate)] {
+            let documents = HashMap::from([(
+                uri.clone(),
+                document_at(&uri, text, revision as i32, revision),
+            )]);
+            let (incremental, _) = incremental_analysis(&mut cache, &uri, &documents, &firestorm);
+            let full = full_analysis(&uri, &documents, &firestorm);
+            assert_analysis_equivalent(&incremental, &full);
+        }
+        assert_eq!(cache.stats().environment_invalidations, 0);
+
+        // A dialect change changes the preprocessing environment and drops the
+        // retained parse outright.
+        let mut lsl = LintConfig::default();
+        lsl.set_preprocess(true);
+        let documents = HashMap::from([(uri.clone(), document_at(&uri, with_gate, 4, 4))]);
+        let (incremental, _) = incremental_analysis(&mut cache, &uri, &documents, &lsl);
+        let full = full_analysis(&uri, &documents, &lsl);
+        assert_analysis_equivalent(&incremental, &full);
+        assert_eq!(cache.stats().environment_invalidations, 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incremental_ast_reuse_does_not_commit_cancelled_work() {
+        let root = temp_root("incremental-cancel");
+        let uri = Url::from_file_path(root.join("main.lsl")).unwrap();
+        let document = document_at(&uri, "default { state_entry() {} }\n", 1, 1);
+        let documents = HashMap::from([(uri.clone(), document.clone())]);
+        let cancellation = AnalysisCancellationToken::new();
+        cancellation.cancel();
+        let result = analyze_document_with_reuse(
+            &uri,
+            &document,
+            &LintConfig::default(),
+            &documents,
+            &cancellation,
+            None,
+            true,
+        );
+        assert!(matches!(result, Err(AnalyzeDocumentError::Cancelled)));
+        fs::remove_dir_all(root).unwrap();
     }
 }

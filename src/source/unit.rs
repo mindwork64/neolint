@@ -3,6 +3,8 @@
 //! A unit owns its original sources and either prepared mode (one
 //! `PreparedSource`/`SourceMap` pair) or plain-LSL Legacy mode (neither).
 
+use crate::ast::reuse::{AstReuseStats, ReuseSource};
+use crate::ast::Ast;
 use crate::cancellation::AnalysisCancellationToken;
 use crate::config::LintConfig;
 use crate::diagnostic::resolve::{LegacyDiagnostic, PreparedDiagnostic, RenderedDiagnostic};
@@ -50,6 +52,23 @@ pub struct AnalysisUnit {
     id: AnalysisUnitId,
     manager: SourceManager,
     prepared: Option<PreparedSource>,
+}
+
+/// AST parse product shared by semantic analysis and the editor symbol index.
+///
+/// The `Arc<Ast>` is the exact tree the semantic pass consumed; the fragments
+/// are clean top-level items that a later LSP analysis may reuse when their
+/// prepared text and parser options are unchanged.
+pub(crate) struct AstAnalysisProduct {
+    pub(crate) ast: Arc<Ast>,
+    pub(crate) source: Option<Arc<ReuseSource>>,
+    pub(crate) stats: AstReuseStats,
+}
+
+/// Result of one cancellable configured analysis.
+pub(crate) struct CancellableAnalysisOutput {
+    pub(crate) analysis: UnitEngineAnalysis,
+    pub(crate) ast: Option<AstAnalysisProduct>,
 }
 
 impl AnalysisUnit {
@@ -246,11 +265,56 @@ impl AnalysisUnit {
         options: &EngineAnalysisOptions,
         cancellation: &AnalysisCancellationToken,
     ) -> Result<UnitEngineAnalysis, CancellableAnalysisError> {
+        Ok(self
+            .analyze_with_config_cancellable_inner(
+                config,
+                options,
+                cancellation,
+                None,
+                false,
+                false,
+            )?
+            .analysis)
+    }
+
+    /// Analyze with cooperative cancellation and return the AST parse product.
+    ///
+    /// The LSP uses the returned [`AstAnalysisProduct`] for editor indexing and
+    /// to retain clean top-level fragments for the next revision. AST semantic
+    /// analysis and the symbol index therefore consume one parse, not two.
+    #[allow(dead_code)] // Consumed by the optional LSP worker feature.
+    pub(crate) fn analyze_with_config_cancellable_with_ast(
+        &self,
+        config: &LintConfig,
+        options: &EngineAnalysisOptions,
+        cancellation: &AnalysisCancellationToken,
+        reuse: Option<&mut ReuseSource>,
+        retain_fragments: bool,
+    ) -> Result<CancellableAnalysisOutput, CancellableAnalysisError> {
+        self.analyze_with_config_cancellable_inner(
+            config,
+            options,
+            cancellation,
+            reuse,
+            true,
+            retain_fragments,
+        )
+    }
+
+    fn analyze_with_config_cancellable_inner(
+        &self,
+        config: &LintConfig,
+        options: &EngineAnalysisOptions,
+        cancellation: &AnalysisCancellationToken,
+        reuse: Option<&mut ReuseSource>,
+        collect_ast: bool,
+        retain_fragments: bool,
+    ) -> Result<CancellableAnalysisOutput, CancellableAnalysisError> {
         if cancellation.is_cancelled() {
             return Err(CancellableAnalysisError::Cancelled);
         }
         let suppression = config.display_suppression();
-        let analysis = if let Some(prepared) = &self.prepared {
+        let (analysis, ast) = if let Some(prepared) = &self.prepared {
             self.analyze_prepared_controlled(
                 prepared,
                 config.engine(),
@@ -260,6 +324,9 @@ impl AnalysisUnit {
                 false,
                 &suppression,
                 Some(cancellation),
+                collect_ast,
+                retain_fragments,
+                reuse,
             )?
         } else {
             if config.engine().requires_prepared_source() {
@@ -271,7 +338,7 @@ impl AnalysisUnit {
             if cancellation.is_cancelled() {
                 return Err(CancellableAnalysisError::Cancelled);
             }
-            UnitEngineAnalysis::new(diagnostics, None, tokens)
+            (UnitEngineAnalysis::new(diagnostics, None, tokens), None)
         };
         if cancellation.is_cancelled() {
             return Err(CancellableAnalysisError::Cancelled);
@@ -286,7 +353,10 @@ impl AnalysisUnit {
                 configured.push(rendered);
             }
         }
-        Ok(UnitEngineAnalysis::new(configured, comparison, tokens))
+        Ok(CancellableAnalysisOutput {
+            analysis: UnitEngineAnalysis::new(configured, comparison, tokens),
+            ast,
+        })
     }
 
     /// Run target-aware AST analysis with an explicit Second Life God Mode opt-in.
@@ -397,8 +467,11 @@ impl AnalysisUnit {
             allow_god_mode,
             suppression,
             None,
+            false,
+            false,
+            None,
         ) {
-            Ok(result) => Ok(result),
+            Ok((result, _)) => Ok(result),
             Err(CancellableAnalysisError::Analysis(EngineAnalysisError::Span(error))) => Err(error),
             Err(CancellableAnalysisError::Cancelled) => {
                 unreachable!("no cancellation token was supplied")
@@ -422,7 +495,10 @@ impl AnalysisUnit {
         allow_god_mode: bool,
         suppression: &DisplaySuppression,
         cancellation: Option<&AnalysisCancellationToken>,
-    ) -> Result<UnitEngineAnalysis, CancellableAnalysisError> {
+        collect_ast: bool,
+        retain_fragments: bool,
+        reuse: Option<&mut ReuseSource>,
+    ) -> Result<(UnitEngineAnalysis, Option<AstAnalysisProduct>), CancellableAnalysisError> {
         if cancellation.is_some_and(|token| token.is_cancelled()) {
             return Err(CancellableAnalysisError::Cancelled);
         }
@@ -458,7 +534,9 @@ impl AnalysisUnit {
             prepared.switches_enabled(),
             prepared.lazy_lists_enabled(),
         );
+        let shared_text = Arc::clone(prepared.shared_text());
         let mut comparison = None;
+        let mut ast_product = None;
         let display: Vec<Diagnostic> = match engine {
             AnalysisEngine::Legacy => {
                 let legacy_syntax = LegacySyntax::parse(&tokens);
@@ -469,12 +547,17 @@ impl AnalysisUnit {
                 display
             }
             AnalysisEngine::Ast => {
-                let (ast, ast_syntax) = if let Some(cancellation) = cancellation {
-                    AstSyntax::parse_cancellable(&tokens, options, cancellation)
-                        .ok_or(CancellableAnalysisError::Cancelled)?
-                } else {
-                    AstSyntax::parse(&tokens, options)
-                };
+                let (ast, _shared_text, ast_syntax, product) = Self::parse_ast_for_analysis(
+                    &tokens,
+                    text,
+                    &shared_text,
+                    options,
+                    cancellation,
+                    collect_ast,
+                    retain_fragments,
+                    reuse,
+                )?;
+                ast_product = product;
                 let ast_semantic = if let Some(cancellation) = cancellation {
                     analyze_ast_semantics_cancellable(
                         &ast,
@@ -507,12 +590,17 @@ impl AnalysisUnit {
             AnalysisEngine::Compare => {
                 let legacy_syntax = LegacySyntax::parse(&tokens);
                 let legacy_semantic = analyze_legacy_semantics(&tokens, &legacy_syntax);
-                let (ast, ast_syntax) = if let Some(cancellation) = cancellation {
-                    AstSyntax::parse_cancellable(&tokens, options, cancellation)
-                        .ok_or(CancellableAnalysisError::Cancelled)?
-                } else {
-                    AstSyntax::parse(&tokens, options)
-                };
+                let (ast, _shared_text, ast_syntax, product) = Self::parse_ast_for_analysis(
+                    &tokens,
+                    text,
+                    &shared_text,
+                    options,
+                    cancellation,
+                    collect_ast,
+                    retain_fragments,
+                    reuse,
+                )?;
+                ast_product = product;
                 let ast_semantic = if let Some(cancellation) = cancellation {
                     analyze_ast_semantics_cancellable(
                         &ast,
@@ -585,7 +673,54 @@ impl AnalysisUnit {
             return Err(CancellableAnalysisError::Cancelled);
         }
         let tokens = if collect_tokens { tokens } else { Vec::new() };
-        Ok(UnitEngineAnalysis::new(rendered, comparison, tokens))
+        Ok((
+            UnitEngineAnalysis::new(rendered, comparison, tokens),
+            ast_product,
+        ))
+    }
+
+    /// Parse the AST once for both semantic analysis and editor indexing.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn parse_ast_for_analysis(
+        tokens: &[crate::lexer::Token],
+        text: &str,
+        shared_text: &Arc<str>,
+        options: crate::ast::AstParseOptions,
+        cancellation: Option<&AnalysisCancellationToken>,
+        collect_ast: bool,
+        retain_fragments: bool,
+        reuse: Option<&mut ReuseSource>,
+    ) -> Result<(Arc<Ast>, Arc<str>, AstSyntax, Option<AstAnalysisProduct>), CancellableAnalysisError>
+    {
+        if let Some(cancellation) = cancellation {
+            let run =
+                AstSyntax::parse_cancellable_reusing(tokens, text, options, reuse, cancellation)
+                    .ok_or(CancellableAnalysisError::Cancelled)?;
+            let product = if collect_ast {
+                let source = retain_fragments.then(|| {
+                    Arc::new(ReuseSource::from_parse(
+                        Arc::clone(&run.ast),
+                        Arc::clone(shared_text),
+                        options,
+                        run.syntax.as_slice(),
+                        &run.item_token_ranges,
+                        &run.item_has_diagnostics,
+                        tokens,
+                    ))
+                });
+                Some(AstAnalysisProduct {
+                    ast: Arc::clone(&run.ast),
+                    source,
+                    stats: run.stats,
+                })
+            } else {
+                None
+            };
+            Ok((run.ast, Arc::clone(shared_text), run.syntax, product))
+        } else {
+            let (ast, syntax) = AstSyntax::parse(tokens, options);
+            Ok((Arc::new(ast), Arc::clone(shared_text), syntax, None))
+        }
     }
 
     /// Tag a frozen legacy diagnostic with this unit.

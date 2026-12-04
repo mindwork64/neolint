@@ -3,6 +3,7 @@
 pub mod ext;
 pub mod node;
 pub mod parser;
+pub(crate) mod reuse;
 pub mod types;
 
 pub use ext::{
@@ -17,4 +18,6 @@ pub use types::{
     AssignmentOperator, BinaryOperator, IncrementOperator, Type, TypeKind, UnaryOperator,
 };
 
-pub(crate) use parser::parse_ast_with_options_cancellable;
+pub(crate) use parser::{
+    parse_ast_with_options_cancellable, parse_ast_with_options_cancellable_reusing,
+};

@@ -11,6 +11,7 @@ use super::ext::{
     AstParseOptions, BreakStatement, LazyIndexExpression, SwitchArm, SwitchLabel, SwitchStatement,
 };
 use super::node::*;
+use super::reuse::{AstParseOutput, AstReuseStats, FragmentClass, ReuseSource};
 use super::types::*;
 
 /// Maximum recursive AST nesting depth.
@@ -31,8 +32,13 @@ struct ParsedArguments {
 
 struct Parser<'a> {
     tokens: &'a [Token],
+    source: &'a str,
+    reuse: Option<&'a mut ReuseSource>,
     cancellation: Option<&'a AnalysisCancellationToken>,
     current: usize,
+    item_token_ranges: Vec<(usize, usize)>,
+    item_has_diagnostics: Vec<bool>,
+    reuse_stats: AstReuseStats,
     diagnostics: Vec<Diagnostic>,
     states_started: bool,
     default_state_seen: bool,
@@ -49,13 +55,20 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     fn new(
         tokens: &'a [Token],
+        source: &'a str,
+        reuse: Option<&'a mut ReuseSource>,
         options: AstParseOptions,
         cancellation: Option<&'a AnalysisCancellationToken>,
     ) -> Self {
         Self {
             tokens,
+            source,
+            reuse,
             cancellation,
             current: 0,
+            item_token_ranges: Vec::new(),
+            item_has_diagnostics: Vec::new(),
+            reuse_stats: AstReuseStats::default(),
             diagnostics: Vec::new(),
             states_started: false,
             default_state_seen: false,
@@ -70,10 +83,30 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn run(mut self) -> (Ast, Vec<Diagnostic>) {
+    fn run(mut self) -> AstParseOutput {
         let mut items = Vec::new();
         while !self.at_end() {
             let before = self.current;
+            let diagnostics_before = self.diagnostics.len();
+            if let Some((item, consumed, class)) = self.match_reusable_top_level() {
+                self.item_token_ranges
+                    .push((before, before.saturating_add(consumed)));
+                self.item_has_diagnostics.push(false);
+                self.reuse_stats.fragments_reused += 1;
+                self.reuse_stats.reused_bytes +=
+                    item_span(&item).end.saturating_sub(item_span(&item).start);
+                match class {
+                    FragmentClass::Declaration => {}
+                    FragmentClass::NonDefaultState => self.states_started = true,
+                    FragmentClass::DefaultState => {
+                        self.states_started = true;
+                        self.default_state_seen = true;
+                    }
+                }
+                self.current += consumed;
+                items.push(item);
+                continue;
+            }
             if self.is_type() || self.is_untyped_function_declaration() {
                 if self.states_started {
                     self.error_here(
@@ -82,11 +115,12 @@ impl<'a> Parser<'a> {
                     );
                 }
                 if let Some(item) = self.parse_global_declaration() {
-                    items.push(item);
+                    self.push_parsed_item(&mut items, item, before, diagnostics_before);
                 }
             } else if self.check(TokenKind::KwDefault) || self.check(TokenKind::KwState) {
                 self.states_started = true;
-                items.push(TopLevel::State(self.parse_state()));
+                let item = TopLevel::State(self.parse_state());
+                self.push_parsed_item(&mut items, item, before, diagnostics_before);
             } else {
                 let span = self.here_span();
                 self.error_here(
@@ -94,10 +128,15 @@ impl<'a> Parser<'a> {
                     "expected a global declaration or state definition",
                 );
                 self.synchronize_top_level();
-                items.push(TopLevel::Error(ErrorNode {
-                    span,
-                    code: Some("PAR001"),
-                }));
+                self.push_parsed_item(
+                    &mut items,
+                    TopLevel::Error(ErrorNode {
+                        span,
+                        code: Some("PAR001"),
+                    }),
+                    before,
+                    diagnostics_before,
+                );
             }
             if self.current == before {
                 self.advance();
@@ -114,13 +153,49 @@ impl<'a> Parser<'a> {
         } else {
             self.span_from(0, end)
         };
-        (
-            Ast {
+        AstParseOutput {
+            ast: Ast {
                 items,
                 recovered_functions: self.recovered_functions,
                 span,
             },
-            self.diagnostics,
+            diagnostics: self.diagnostics,
+            item_token_ranges: self.item_token_ranges,
+            item_has_diagnostics: self.item_has_diagnostics,
+            stats: self.reuse_stats,
+        }
+    }
+
+    fn push_parsed_item(
+        &mut self,
+        items: &mut Vec<TopLevel>,
+        item: TopLevel,
+        start: usize,
+        diagnostics_before: usize,
+    ) {
+        self.item_token_ranges.push((start, self.current));
+        self.item_has_diagnostics
+            .push(self.diagnostics.len() > diagnostics_before);
+        self.reuse_stats.fragments_parsed += 1;
+        let span = item_span(&item);
+        self.reuse_stats.parsed_bytes += span.end.saturating_sub(span.start);
+        items.push(item);
+    }
+
+    fn match_reusable_top_level(&mut self) -> Option<(TopLevel, usize, FragmentClass)> {
+        if self.is_cancelled() {
+            return None;
+        }
+        let reuse = self.reuse.as_mut()?;
+        if reuse.options() != self.options {
+            return None;
+        }
+        reuse.match_at(
+            self.tokens,
+            self.current,
+            self.source,
+            self.states_started,
+            self.default_state_seen,
         )
     }
 
@@ -2743,12 +2818,25 @@ pub fn parse_ast_with_options(
     tokens: &[Token],
     options: AstParseOptions,
 ) -> (Ast, Vec<Diagnostic>) {
+    let output = run_parser(tokens, "", None, options, None);
+    (output.ast, output.diagnostics)
+}
+
+fn run_parser(
+    tokens: &[Token],
+    source: &str,
+    reuse: Option<&mut ReuseSource>,
+    options: AstParseOptions,
+    cancellation: Option<&AnalysisCancellationToken>,
+) -> AstParseOutput {
     const PARSER_STACK_BYTES: usize = 16 * 1024 * 1024;
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .name("neolint-ast-parser".to_owned())
             .stack_size(PARSER_STACK_BYTES)
-            .spawn_scoped(scope, || Parser::new(tokens, options, None).run());
+            .spawn_scoped(scope, || {
+                Parser::new(tokens, source, reuse, options, cancellation).run()
+            });
         match worker {
             Ok(handle) => match handle.join() {
                 Ok(result) => result,
@@ -2770,28 +2858,39 @@ pub(crate) fn parse_ast_with_options_cancellable(
     if cancellation.is_cancelled() {
         return None;
     }
-    const PARSER_STACK_BYTES: usize = 16 * 1024 * 1024;
-    let result = std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .name("neolint-ast-parser".to_owned())
-            .stack_size(PARSER_STACK_BYTES)
-            .spawn_scoped(scope, || {
-                Parser::new(tokens, options, Some(cancellation)).run()
-            });
-        match worker {
-            Ok(handle) => match handle.join() {
-                Ok(result) => result,
-                Err(_) => {
-                    worker_failure_result(tokens, "AST parser worker terminated unexpectedly")
-                }
-            },
-            Err(_) => worker_failure_result(tokens, "AST parser worker stack could not be created"),
-        }
-    });
-    (!cancellation.is_cancelled()).then_some(result)
+    let result = run_parser(tokens, "", None, options, Some(cancellation));
+    (!cancellation.is_cancelled()).then_some((result.ast, result.diagnostics))
 }
 
-fn worker_failure_result(tokens: &[Token], reason: &str) -> (Ast, Vec<Diagnostic>) {
+/// Parse while allowing clean top-level items to be reused from `reuse`.
+///
+/// `source` is the exact text the tokens were lexed from. The returned output
+/// carries token ranges and reuse counters so the caller can build the next
+/// cache. Reuse is refused automatically when parser options differ.
+pub(crate) fn parse_ast_with_options_cancellable_reusing(
+    tokens: &[Token],
+    source: &str,
+    reuse: Option<&mut ReuseSource>,
+    options: AstParseOptions,
+    cancellation: &AnalysisCancellationToken,
+) -> Option<AstParseOutput> {
+    if cancellation.is_cancelled() {
+        return None;
+    }
+    let output = run_parser(tokens, source, reuse, options, Some(cancellation));
+    (!cancellation.is_cancelled()).then_some(output)
+}
+
+fn item_span(item: &TopLevel) -> Span {
+    match item {
+        TopLevel::Global(global) => global.span,
+        TopLevel::Function(function) => function.span,
+        TopLevel::State(state) => state.span,
+        TopLevel::Error(error) => error.span,
+    }
+}
+
+fn worker_failure_result(tokens: &[Token], reason: &str) -> AstParseOutput {
     let span = tokens
         .iter()
         .find(|token| token.kind != TokenKind::Eof)
@@ -2807,20 +2906,23 @@ fn worker_failure_result(tokens: &[Token], reason: &str) -> (Ast, Vec<Diagnostic
             },
             |token| token.span,
         );
-    (
-        Ast {
+    AstParseOutput {
+        ast: Ast {
             items: Vec::new(),
             recovered_functions: Vec::new(),
             span,
         },
-        vec![Diagnostic {
+        diagnostics: vec![Diagnostic {
             code: AST_WORKER_UNAVAILABLE,
             severity: Severity::Error,
             kind: DiagnosticKind::Syntax,
             message: format!("{reason}; parsing was aborted safely"),
             span,
         }],
-    )
+        item_token_ranges: Vec::new(),
+        item_has_diagnostics: Vec::new(),
+        stats: AstReuseStats::default(),
+    }
 }
 
 #[cfg(test)]
@@ -2854,11 +2956,11 @@ mod tests {
                 end_column: 4,
             },
         }];
-        let (ast, diagnostics) = worker_failure_result(&tokens, "worker unavailable");
-        assert!(ast.items.is_empty());
-        assert_eq!(diagnostics.len(), 1);
-        assert_eq!(diagnostics[0].code, AST_WORKER_UNAVAILABLE);
-        assert_eq!(diagnostics[0].severity, Severity::Error);
-        assert_eq!(diagnostics[0].kind, DiagnosticKind::Syntax);
+        let output = worker_failure_result(&tokens, "worker unavailable");
+        assert!(output.ast.items.is_empty());
+        assert_eq!(output.diagnostics.len(), 1);
+        assert_eq!(output.diagnostics[0].code, AST_WORKER_UNAVAILABLE);
+        assert_eq!(output.diagnostics[0].severity, Severity::Error);
+        assert_eq!(output.diagnostics[0].kind, DiagnosticKind::Syntax);
     }
 }

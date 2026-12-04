@@ -93,6 +93,11 @@ tests and user-facing documentation; update this file at meaningful boundaries.
 
 ## Architecture
 
+LSP incremental AST reuse: per-root retained clean top-level items; exact
+prepared bytes + token boundaries + parser options are the reuse key, and all
+upstream/semantic/index work is recomputed. Full parsing remains the fallback.
+See [`architecture/lsp-incremental-analysis.md`](architecture/lsp-incremental-analysis.md).
+
 CLI/config target profile + preprocessing dialect → `AnalysisRun` → `AnalysisUnit` → SourceManager / optional preprocessor →
 PreparedSource + SourceMap → Legacy, AST or Compare → source-map diagnostic
 rendering → suppression and bounded display (`PRE039`).
@@ -144,8 +149,29 @@ and diagnostic order follows the manifest. See [project-model.md](project-model.
 - Each open `.lsl` root has an independent analysis/configuration snapshot.
   Hover, definition and completion are scoped to that current root; there is no
   cross-file include navigation or workspace-wide symbol index.
-- Affected roots are reanalyzed in full. Incremental parsing/AST reuse is not
-  implemented.
+- Incremental **AST parsing** reuse is implemented (#151). A per-root, bounded
+  cache retains clean top-level items from the latest successful analysis and
+  moves them into the next AST when their exact prepared bytes, token boundaries
+  and parser options match; unchanged items skip parsing and span relocation.
+  Parser cleanliness is tracked per item, including diagnostics reported at the
+  following token outside that item's AST span. Preprocessing, lexing,
+  whole-program semantics, source mapping and the editor index are always
+  recomputed, so target/config/macro/include changes cannot reuse stale results.
+  The full-analysis fallback remains for misses, invalidation, malformed/
+  ambiguous regions, cancellation and budget eviction.
+- AST semantic analysis and editor indexing now share one parse product; the
+  previous second lex/parse for the symbol index is removed for the `ast` and
+  `compare` engines.
+- Architecture, invalidation matrix, memory budgets and benchmark evidence:
+  [`architecture/lsp-incremental-analysis.md`](architecture/lsp-incremental-analysis.md).
+  Release benchmark on the canonical host (pinned core, 20 warm-ups/100 samples)
+  proves repeated reuse (~362 unchanged items per plain revision; estimated
+  retained state ~105–190 KiB per root), but end-to-end latency is noisy: the
+  original three-run series showed a modest plain-workload gain, while three
+  post-fix revalidation runs were effectively flat on plain and ~3.4% slower on
+  the include workload. Do not treat this as a reliable whole-LSP speedup; the
+  optimization avoids parsing unchanged AST items and removes a duplicate parse
+  for the `ast`/`compare` editor index. No wall-clock threshold is enforced in CI.
 - The VS Code extension is in `editors/vscode`. It includes the production
   `vscode-languageclient` runtime dependency in its VSIX. The release package
   is installed from VSIX; Marketplace publishing is not configured.

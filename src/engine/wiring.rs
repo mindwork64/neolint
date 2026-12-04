@@ -7,6 +7,9 @@
 //! [`LegacySyntax`] and [`AstSyntax`] newtypes and their narrow analyzer helpers
 //! make such a swap a type error inside the engine.
 
+use std::sync::Arc;
+
+use crate::ast::reuse::{AstParseOutput, AstReuseStats, ReuseSource};
 use crate::ast::{Ast, AstParseOptions};
 use crate::diagnostic::Diagnostic;
 use crate::lexer::Token;
@@ -43,21 +46,53 @@ impl AstSyntax {
         (ast, Self(diagnostics))
     }
 
-    /// Parse with cooperative cancellation for background analysis.
-    pub(crate) fn parse_cancellable(
+    /// Borrow the raw parser findings for cache-cleanliness checks.
+    pub(crate) fn as_slice(&self) -> &[Diagnostic] {
+        &self.0
+    }
+
+    /// Parse with cooperative cancellation and optional clean-fragment reuse.
+    pub(crate) fn parse_cancellable_reusing(
         tokens: &[Token],
+        source: &str,
         options: AstParseOptions,
+        reuse: Option<&mut ReuseSource>,
         cancellation: &crate::cancellation::AnalysisCancellationToken,
-    ) -> Option<(Ast, Self)> {
-        let (ast, diagnostics) =
-            crate::ast::parse_ast_with_options_cancellable(tokens, options, cancellation)?;
-        Some((ast, Self(diagnostics)))
+    ) -> Option<AstParseRun> {
+        let output: AstParseOutput = crate::ast::parse_ast_with_options_cancellable_reusing(
+            tokens,
+            source,
+            reuse,
+            options,
+            cancellation,
+        )?;
+        Some(AstParseRun {
+            ast: Arc::new(output.ast),
+            syntax: Self(output.diagnostics),
+            item_token_ranges: output.item_token_ranges,
+            item_has_diagnostics: output.item_has_diagnostics,
+            stats: output.stats,
+        })
     }
 
     /// Consume the raw parser findings for display rendering.
     pub(crate) fn into_diagnostics(self) -> Vec<Diagnostic> {
         self.0
     }
+}
+
+/// One cancellable AST parse plus the metadata needed to retain fragments.
+pub(crate) struct AstParseRun {
+    /// Parsed syntax tree.
+    pub(crate) ast: Arc<Ast>,
+    /// AST parser diagnostics, consumable only by the AST semantic pass.
+    pub(crate) syntax: AstSyntax,
+    /// Half-open token ranges of `ast.items`.
+    pub(crate) item_token_ranges: Vec<(usize, usize)>,
+    /// Whether parsing each corresponding top-level item emitted a diagnostic.
+    pub(crate) item_has_diagnostics: Vec<bool>,
+    /// Reuse counters for this parse.
+    pub(crate) stats: AstReuseStats,
 }
 
 #[cfg(test)]
