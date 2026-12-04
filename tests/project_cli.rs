@@ -450,3 +450,72 @@ fn project_rejects_positional_inputs_and_missing_manifest_entries() {
         String::from_utf8_lossy(&missing.stderr)
     );
 }
+
+#[test]
+fn project_fix_applies_safe_fixes_per_script() {
+    let project = TempProject::new();
+    for name in ["first", "second"] {
+        project.write(
+            &format!("Scripts/{name}.lsl"),
+            &format!(
+                "integer value_{name} = 0;\ndefault {{ state_entry() {{ if (value_{name} = 1) {{ value_{name} = 2; }} }} }}\n"
+            ),
+        );
+    }
+    project.manifest("script = Scripts/first.lsl\nscript = Scripts/second.lsl\n");
+    let output = project.run(&["--fix"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("neolint: fixed").count(), 2, "{stderr}");
+    for name in ["first", "second"] {
+        let contents =
+            fs::read_to_string(project.root.join(format!("Scripts/{name}.lsl"))).unwrap();
+        assert!(
+            contents.contains(&format!("if ((value_{name} = 1))")),
+            "{contents}"
+        );
+    }
+    let second = project.run(&["--fix"]);
+    assert_eq!(second.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("no safe fixes found"));
+}
+
+#[test]
+fn project_fix_merges_identical_edits_from_a_shared_include_once() {
+    let project = TempProject::new();
+    project.write("includes/shared.inc", "integer shared_value = 0;\ninteger check() { if (shared_value = 1) { shared_value = 2; } return shared_value; }\n");
+    project.write(
+        "project.conf",
+        "preprocess = true\ninclude_dir = ./includes\n",
+    );
+    project.write(
+        "Scripts/first.lsl",
+        "#include \"shared.inc\"\ndefault { state_entry() { shared_value = check(); } }\n",
+    );
+    project.write(
+        "Scripts/second.lsl",
+        "#include \"shared.inc\"\ndefault { state_entry() { shared_value = check(); } }\n",
+    );
+    project.manifest(
+        "config = project.conf\nscript = Scripts/first.lsl\nscript = Scripts/second.lsl\n",
+    );
+    let output = project.run(&["--fix"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("neolint: fixed").count(), 1, "{stderr}");
+    let include = fs::read_to_string(project.root.join("includes/shared.inc")).unwrap();
+    assert!(include.contains("if ((shared_value = 1))"), "{include}");
+    assert_eq!(include.matches("if ((shared_value = 1))").count(), 1);
+}

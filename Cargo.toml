@@ -40,3 +40,8 @@ winres = "0.1"
 name = "lsp_protocol"
 path = "tests/lsp_protocol.rs"
 required-features = ["lsp"]
+
+[[test]]
+name = "lsp_incremental_bench"
+path = "tests/lsp_incremental_bench.rs"
+required-features = ["lsp"]

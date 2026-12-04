@@ -3047,3 +3047,234 @@ fn opensim_target_version_is_selectable_from_cli_and_config() {
 
     fs::remove_dir_all(directory).unwrap();
 }
+
+const FIXABLE_SCRIPT: &str =
+    "integer value = 0;\ndefault { state_entry() { if (value = 1) { value = 2; } } }\n";
+
+#[test]
+fn fix_flags_are_opt_in_and_dry_run_never_writes() {
+    let directory = temporary_directory();
+    let source = directory.join("fixable.lsl");
+    fs::write(&source, FIXABLE_SCRIPT).unwrap();
+    let source_arg = source.to_str().unwrap();
+    let before = fs::read(&source).unwrap();
+    let before_modified = fs::metadata(&source).unwrap().modified().unwrap();
+
+    let normal = run_args(&[source_arg]);
+    assert_eq!(
+        normal.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&normal.stderr)
+    );
+    assert!(String::from_utf8_lossy(&normal.stdout).contains("SEM041"));
+    assert_eq!(fs::read(&source).unwrap(), before);
+    assert_eq!(
+        fs::metadata(&source).unwrap().modified().unwrap(),
+        before_modified
+    );
+
+    let preview = run_args(&["--fix-dry-run", source_arg]);
+    assert_eq!(preview.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&preview.stderr).contains("fix preview"),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("SEM041"));
+    assert_eq!(fs::read(&source).unwrap(), before);
+    assert_eq!(
+        fs::metadata(&source).unwrap().modified().unwrap(),
+        before_modified
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn fix_applies_sem041_reports_paths_and_is_idempotent() {
+    let directory = temporary_directory();
+    let source = directory.join("fixable.lsl");
+    fs::write(&source, FIXABLE_SCRIPT).unwrap();
+    let source_arg = source.to_str().unwrap();
+
+    let applied = run_args(&["--fix", source_arg]);
+    assert_eq!(applied.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&applied.stderr);
+    assert!(stderr.contains("fixed"), "{stderr}");
+    assert!(stderr.contains("1 fixes"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&applied.stdout);
+    assert!(!stdout.contains("SEM041"), "{stdout}");
+    let fixed = fs::read_to_string(&source).unwrap();
+    assert_eq!(
+        fixed,
+        "integer value = 0;\ndefault { state_entry() { if ((value = 1)) { value = 2; } } }\n"
+    );
+
+    let second = run_args(&["--fix", source_arg]);
+    assert_eq!(second.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("no safe fixes found"));
+    assert_eq!(fs::read_to_string(&source).unwrap(), fixed);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn fix_applies_multiple_independent_fixes_in_one_file() {
+    let directory = temporary_directory();
+    let source = directory.join("multiple.lsl");
+    fs::write(
+        &source,
+        "integer first = 0;\ninteger second = 0;\ndefault { state_entry() { if (first = 1) { first = 2; } if (second = 3) { second = 4; } } }\n",
+    )
+    .unwrap();
+    let output = run_args(&["--fix", source.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("2 fixes"), "{stderr}");
+    let fixed = fs::read_to_string(&source).unwrap();
+    assert!(fixed.contains("if ((first = 1))"), "{fixed}");
+    assert!(fixed.contains("if ((second = 3))"), "{fixed}");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn fix_preserves_bom_crlf_and_non_ascii_source_bytes() {
+    let directory = temporary_directory();
+    let source = directory.join("unicode.lsl");
+    let contents = "string label = \"caf\u{e9}\";\r\ninteger value = 0;\r\ndefault { state_entry() { if (value = 1) { llOwnerSay(label); } } }\r\n";
+    fs::write(&source, contents).unwrap();
+    let output = run_args(&["--fix", source.to_str().unwrap()]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let fixed = fs::read_to_string(&source).unwrap();
+    assert_eq!(
+        fixed,
+        "string label = \"caf\u{e9}\";\r\ninteger value = 0;\r\ndefault { state_entry() { if ((value = 1)) { llOwnerSay(label); } } }\r\n"
+    );
+
+    // The lexer currently rejects a leading BOM as LEX000, so no fix exists.
+    // Fix mode must leave those bytes untouched rather than guessing.
+    let bom_source = directory.join("bom.lsl");
+    let bom_contents =
+        "\u{feff}integer value = 0;\ndefault { state_entry() { if (value = 1) { value = 2; } } }\n";
+    fs::write(&bom_source, bom_contents).unwrap();
+    let bom_output = run_args(&["--fix", bom_source.to_str().unwrap()]);
+    assert_eq!(bom_output.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&bom_source).unwrap(), bom_contents);
+    assert!(!String::from_utf8_lossy(&bom_output.stderr).contains("fixed"));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn fix_mode_rejects_unsupported_engines_and_stdin() {
+    let directory = temporary_directory();
+    let source = directory.join("fixable.lsl");
+    fs::write(&source, FIXABLE_SCRIPT).unwrap();
+    let source_arg = source.to_str().unwrap();
+    for args in [
+        vec!["--fix", "--engine", "legacy", source_arg],
+        vec!["--fix-dry-run", "--engine", "compare", source_arg],
+        vec!["--fix", "--fix-dry-run", source_arg],
+    ] {
+        let output = run_args(&args);
+        assert_eq!(output.status.code(), Some(2), "args: {args:?}");
+    }
+    let stdin = run_args_with_stdin(&["--fix", "-"], FIXABLE_SCRIPT.as_bytes());
+    assert_eq!(stdin.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&stdin.stderr).contains("stdin"));
+    assert_eq!(fs::read_to_string(&source).unwrap(), FIXABLE_SCRIPT);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn fix_json_keeps_stdout_machine_readable() {
+    let directory = temporary_directory();
+    let source = directory.join("fixable.lsl");
+    fs::write(&source, FIXABLE_SCRIPT).unwrap();
+    let output = run_args(&["--fix", "--format", "json", source.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.trim_start().starts_with('['), "{stdout}");
+    assert!(stdout.trim_end().ends_with(']'), "{stdout}");
+    assert!(stdout.contains("\"code\""), "{stdout}");
+    assert!(!stdout.contains("fixed"), "{stdout}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("fixed"));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn fix_directory_input_keeps_units_independent() {
+    let directory = temporary_directory();
+    fs::create_dir_all(&directory).unwrap();
+    for name in ["a", "b"] {
+        fs::write(
+            directory.join(format!("{name}.lsl")),
+            format!("integer value_{name} = 0;\ndefault {{ state_entry() {{ if (value_{name} = 1) {{ value_{name} = 2; }} }} }}\n"),
+        )
+        .unwrap();
+    }
+    let output = run_args(&["--fix", directory.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("neolint: fixed").count(), 2, "{stderr}");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn fix_updates_a_directly_mapped_included_file_without_touching_the_root() {
+    let directory = temporary_directory();
+    let includes = directory.join("includes");
+    fs::create_dir_all(&includes).unwrap();
+    fs::write(directory.join(".neolint.conf"), "preprocess = true\n").unwrap();
+    let include = includes.join("shared.inc");
+    fs::write(
+        &include,
+        "integer shared_value = 0;\ninteger check() { if (shared_value = 1) { shared_value = 2; } return shared_value; }\n",
+    )
+    .unwrap();
+    let root = directory.join("main.lsl");
+    let root_source =
+        "#include \"shared.inc\"\ndefault { state_entry() { shared_value = check(); } }\n";
+    fs::write(&root, root_source).unwrap();
+
+    let config = directory.join(".neolint.conf");
+    let output = run_args(&[
+        "--config",
+        config.to_str().unwrap(),
+        "--include-dir",
+        includes.to_str().unwrap(),
+        "--fix",
+        root.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("shared.inc"), "{stderr}");
+    assert!(stderr.contains("fixed"), "{stderr}");
+    assert!(fs::read_to_string(&include)
+        .unwrap()
+        .contains("if ((shared_value = 1))"));
+    assert_eq!(fs::read_to_string(&root).unwrap(), root_source);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn fix_does_not_rewrite_diagnostics_without_a_rule_fix() {
+    let directory = temporary_directory();
+    let source = directory.join("unfixable.lsl");
+    let contents = "default { state_entry() { llSay(0); } }\n";
+    fs::write(&source, contents).unwrap();
+    let output = run_args(&["--fix", source.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no safe fixes found"));
+    assert_eq!(fs::read_to_string(&source).unwrap(), contents);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("SEM002"));
+    fs::remove_dir_all(directory).unwrap();
+}
