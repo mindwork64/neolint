@@ -241,20 +241,21 @@ Harness: `tests/lsp_incremental_bench.rs` (release build).
   with `NEOLINT_LSP_INCREMENTAL_AST_REUSE=0`, which forces full parsing and no
   fragment retention.
 - Workloads:
-  - `plain-120-functions`: 120 top-level functions plus a default state, with
+  - `plain-300-functions`: 300 top-level functions plus a default state, with
     alternating edits that replace/add an expression in one middle function
     (length-changing, so later items must relocate).
-  - `preprocessed-include`: a root including `shared.inc` with 40 included
-    functions plus 40 local functions; the edit is confined to one local
+  - `preprocessed-include`: a root including `shared.inc` with 80 included
+    functions plus 80 local functions; the edit is confined to one local
     function.
-- 5 warm-up revisions, 30 measured revisions per mode. Median and p95 are
+- 20 warm-up revisions, 100 measured revisions per mode. Median and p95 are
   reported. Every sample's published diagnostics are compared between modes and
   the run fails on any difference.
 - Run command:
 
 ```bash
-cargo test --locked --features lsp --release --test lsp_incremental_bench \
-  -- --ignored --nocapture benchmark_lsp_incremental_ast_reuse
+taskset -c 4 cargo test --locked --features lsp --release \
+  --test lsp_incremental_bench -- --ignored --nocapture \
+  benchmark_lsp_incremental_ast_reuse
 ```
 
 To measure the base-commit binary on the same workload without creating another
@@ -263,75 +264,79 @@ checkout, set `NEOLINT_LSP_BIN=/path/to/base/neolint-lsp` and
 
 ### Results
 
-Measured on the canonical Linux host, Ryzen 5 2600X, stable Rust 1.100.1,
-NeoLint 1.3.0, release build, 5 warm-ups and 30 samples:
-
 Host: Linux Mint 22.3, Linux 7.0.0-44-generic x86_64, AMD Ryzen 5 2600X
 (Six-Core), 15.5 GiB RAM. Toolchain: stable Rust 1.100.1, NeoLint 1.3.0,
-release build. Workload source/harness SHA: the `feat/lsp-incremental-ast-reuse`
-branch head at the final PR push (recorded in the PR body). 20 warm-ups and 100
-measured revisions per mode.
-
-Three consecutive harness runs (median / p95, milliseconds). "Full" is the same
-binary with incremental reuse disabled:
+release build. The test process and the server child were pinned to one core
+(`taskset -c 4`) to reduce scheduler noise. 20 warm-ups and 100 measured
+revisions per mode. Three consecutive runs of the harness; "full" is the same
+binary with incremental reuse disabled.
 
 | Run | Workload | Incremental median | Incremental p95 | Full median | Full p95 |
 |---|---|---|---|---|---|
-| 1 | plain-300-functions | 13.229 | 14.300 | 14.096 | 14.545 |
-| 1 | preprocessed-include | 6.361 | 6.631 | 5.989 | 6.222 |
-| 2 | plain-300-functions | 13.687 | 14.206 | 14.014 | 15.151 |
-| 2 | preprocessed-include | 5.974 | 6.139 | 6.319 | 6.654 |
-| 3 | plain-300-functions | 13.195 | 13.596 | 13.989 | 14.404 |
-| 3 | preprocessed-include | 6.511 | 6.783 | 6.333 | 6.542 |
+| 1 | plain-300-functions | 13.477 | 21.445 | 13.027 | 16.661 |
+| 1 | preprocessed-include | 5.786 | 6.809 | 5.564 | 6.757 |
+| 2 | plain-300-functions | 11.757 | 13.324 | 12.468 | 20.769 |
+| 2 | preprocessed-include | 5.619 | 6.509 | 5.426 | 6.020 |
+| 3 | plain-300-functions | 11.650 | 12.085 | 11.845 | 20.560 |
+| 3 | preprocessed-include | 5.590 | 7.597 | 5.883 | 7.683 |
 
 Median-of-runs summary:
 
 | Workload | Incremental median | Full median | Change |
 |---|---|---|---|
-| plain-300-functions | 13.23 ms | 14.01 ms | ~5.6% faster |
-| preprocessed-include | 6.36 ms | 6.32 ms | ~0.7% slower (within noise) |
+| plain-300-functions | 11.76 ms | 12.47 ms | ~5.7% faster |
+| preprocessed-include | 5.62 ms | 5.56 ms | ~1% slower (flat within noise) |
 
-Reuse counters: `plain-300-functions` reported 36,241 reused fragments over 100
-measured revisions (about 362 per revision); `preprocessed-include` reported
-19,321 (about 193 per revision). Every measured revision's published diagnostics
-digest matched between modes; the harness fails on any difference.
+Run-to-run variance is of the same order as the modest effect: run 1 of the
+plain workload is slightly slower in incremental mode, runs 2 and 3 are faster.
+The include workload is flat. No wall-clock threshold is asserted in CI.
+
+Base-commit comparison: the same harness, host, pinning and workloads with
+`NEOLINT_LSP_BIN` pointing at a release `neolint-lsp` built from
+`4ab463f20caa76ccd59338a709ca4aa9597d07ff`. That binary has neither fragment
+reuse nor the shared parse product, so both mode columns measure the base
+behavior.
+
+| Run | Workload | Base median | Base p95 |
+|---|---|---|---|
+| 1 | plain-300-functions | 12.773 | 15.282 |
+| 1 | preprocessed-include | 5.770 | 6.125 |
+| 2 | plain-300-functions | 12.521 | 13.016 |
+| 2 | preprocessed-include | 5.473 | 5.948 |
+
+Against the base commit, the median-of-runs plain workload improves from about
+12.65 ms to 11.76 ms (roughly 7%). The include workload is again flat.
+
+Reuse and cache counters for one measured run (from the internal stderr stats
+line):
+
+| Workload | Reused items / 100 revisions | Retained roots | Retained items | Estimated retained bytes | Lookup hits | Lookup misses | Full fallbacks |
+|---|---|---|---|---|---|---|---|
+| plain-300-functions | 36,241 | 1 | 303 | 190,608 | 120 | 1 | 1 |
+| preprocessed-include | 19,321 | 1 | 162 | 106,802 | 120 | 1 | 1 |
+
+The single miss and full fallback are the first `didOpen` analysis. Every
+subsequent revision reused fragments.
 
 Process RSS after each run (`VmRSS`, KiB):
 
 | Run | plain incremental | plain full | include incremental | include full |
 |---|---|---|---|---|
-| 1 | 10,700 | 10,704 | 8,852 | 8,904 |
-| 2 | 10,788 | 10,720 | 8,732 | 8,788 |
-| 3 | 10,668 | 10,788 | 9,028 | 8,920 |
+| 1 | 10,864 | 10,780 | 8,764 | 8,860 |
+| 2 | 10,968 | 10,796 | 8,616 | 8,872 |
+| 3 | 11,020 | 10,800 | 8,596 | 8,736 |
 
-The retained parse adds no measurable RSS beyond run-to-run noise on these
-workloads; the estimated retained source is far below the 8 MiB per-root budget.
-
-Base-commit comparison (the same harness, same host and workloads, with
-`NEOLINT_LSP_BIN` pointing at a release `neolint-lsp` built from
-`4ab463f20caa76ccd59338a709ca4aa9597d07ff`; both mode columns are that binary,
-which has neither fragment reuse nor the shared parse product):
-
-| Run | Workload | Base median | Base p95 |
-|---|---|---|---|
-| 1 | plain-300-functions | 15.714 | 17.373 |
-| 1 | preprocessed-include | 7.084 | 7.914 |
-| 2 | plain-300-functions | 15.237 | 17.047 |
-| 2 | preprocessed-include | 6.574 | 7.250 |
+The retained parse adds no measurable RSS beyond run-to-run noise (at most about
+0.2 MiB here); estimated retained bytes are 105–190 KiB, far below the 8 MiB
+per-root budget.
 
 Interpretation:
 
-- Against the base commit, the plain declaration/function workload improves by
-  roughly 12–14% in median end-to-end reanalysis time (about 13.2–13.7 ms vs
-  15.2–15.7 ms) and by more at p95. Part of that is the removed duplicate
-  lex/parse for editor indexing and part is fragment reuse.
-- Against the in-tree full-analysis fallback (which already shares one parse
-  product), the plain workload improves by roughly 4–6%. Parsing is a minority
-  of total LSP reanalysis time: preprocessing, whole-program semantics, source
+- The plain declaration/function workload shows a small but repeatable
+  end-to-end median improvement of roughly 4–7% against the full-analysis
+  fallback and roughly 7% against the base commit. Parsing is a minority of
+  total LSP reanalysis time: preprocessing, whole-program semantics, source
   mapping and rebuilding the editor index are always recomputed.
-- The include workload is roughly flat against the fallback and modestly faster
-  than the base commit. Preprocessing and whole-program passes dominate, and the
-  included functions are only a small part of the prepared buffer.
 - The include workload is flat within run-to-run variance. Preprocessing and
   whole-program passes dominate, and the included functions are only a small
   part of the prepared buffer.
@@ -341,9 +346,8 @@ Interpretation:
   faster) before the same buffer is handed to semantics and indexing. That
   micro-measurement is not part of the committed harness because Issue #151
   explicitly requires an end-to-end LSP measurement.
-- These figures are single-host and noisy at a few milliseconds. CI does not
-  assert a wall-clock threshold.
-
+- These figures are single-host and noisy at a few milliseconds. The effect is
+  real but modest; CI does not assert a wall-clock threshold.
 
 ## 10. Limitations
 

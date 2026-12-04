@@ -357,6 +357,43 @@ fn reported_reuse(stderr: &str) -> usize {
         .sum()
 }
 
+#[derive(Debug, Default)]
+struct CacheSummary {
+    retained_entries: usize,
+    retained_fragments: usize,
+    retained_bytes: usize,
+    lookup_hits: usize,
+    lookup_misses: usize,
+    full_fallbacks: usize,
+}
+
+fn last_stat(line: &str, key: &str) -> Option<usize> {
+    line.split(&format!("{key}="))
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn cache_summary(stderr: &str) -> CacheSummary {
+    let Some(line) = stderr
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("neolint-lsp incremental-ast"))
+    else {
+        return CacheSummary::default();
+    };
+    CacheSummary {
+        retained_entries: last_stat(line, "retained_entries").unwrap_or(0),
+        retained_fragments: last_stat(line, "retained_fragments").unwrap_or(0),
+        retained_bytes: last_stat(line, "retained_bytes").unwrap_or(0),
+        lookup_hits: last_stat(line, "lookup_hits").unwrap_or(0),
+        lookup_misses: last_stat(line, "lookup_misses").unwrap_or(0),
+        full_fallbacks: last_stat(line, "full_fallbacks").unwrap_or(0),
+    }
+}
+
 #[test]
 fn lsp_incremental_reanalysis_reuses_fragments_with_identical_output() {
     let workspace = unique_dir("reuse");
@@ -428,8 +465,15 @@ fn benchmark_lsp_incremental_ast_reuse() {
         let (incremental_median, incremental_p95) = median_and_p95(&incremental.0);
         let (full_median, full_p95) = median_and_p95(&full.0);
         let reuse = reported_reuse(&incremental.2);
+        let cache = cache_summary(&incremental.2);
         println!(
-            "BENCH workload={workload} incremental_median_ms={incremental_median:.3} incremental_p95_ms={incremental_p95:.3} full_median_ms={full_median:.3} full_p95_ms={full_p95:.3} samples={SAMPLES} reuse_events={reuse} incremental_rss_kib={:?} full_rss_kib={:?}",
+            "BENCH workload={workload} incremental_median_ms={incremental_median:.3} incremental_p95_ms={incremental_p95:.3} full_median_ms={full_median:.3} full_p95_ms={full_p95:.3} samples={SAMPLES} reuse_events={reuse} retained_entries={} retained_fragments={} retained_bytes={} lookup_hits={} lookup_misses={} full_fallbacks={} incremental_rss_kib={:?} full_rss_kib={:?}",
+            cache.retained_entries,
+            cache.retained_fragments,
+            cache.retained_bytes,
+            cache.lookup_hits,
+            cache.lookup_misses,
+            cache.full_fallbacks,
             incremental.1, full.1
         );
         if std::env::var_os("NEOLINT_BENCH_BASELINE").is_none() {

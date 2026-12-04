@@ -162,11 +162,13 @@ and diagnostic order follows the manifest. See [project-model.md](project-model.
   `compare` engines.
 - Architecture, invalidation matrix, memory budgets and benchmark evidence:
   [`architecture/lsp-incremental-analysis.md`](architecture/lsp-incremental-analysis.md).
-  Release benchmark on the canonical host: `plain-300-functions` median ~13.23 ms
-  incremental vs ~14.01 ms full (~5.6% faster); a preprocessed include workload
-  was flat within noise. Parsing was skipped for ~362 items per plain revision.
-  End-to-end benefit is limited because semantics and index construction
-  dominate; no wall-clock threshold is enforced in CI.
+  Release benchmark on the canonical host (pinned core, 20 warm-ups/100 samples):
+  `plain-300-functions` median-of-runs ~11.76 ms incremental vs ~12.47 ms full
+  (~5.7% faster) and ~12.65 ms at the base commit (~7% faster); a preprocessed
+  include workload was flat within noise. ~362 unchanged items per plain revision
+  were reused; estimated retained state was ~105–190 KiB per root. End-to-end
+  benefit is limited because semantics and index construction dominate; no
+  wall-clock threshold is enforced in CI.
 - The VS Code extension is in `editors/vscode`. It includes the production
   `vscode-languageclient` runtime dependency in its VSIX. The release package
   is installed from VSIX; Marketplace publishing is not configured.
