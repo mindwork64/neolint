@@ -105,6 +105,7 @@ impl LspClient {
             supports_snippets,
             supports_document_changes,
             supports_quickfix_literals,
+            true,
         )
     }
 
@@ -119,9 +120,23 @@ impl LspClient {
             true,
             true,
             true,
+            true,
         )
     }
 
+    fn with_incremental_ast_reuse(workspace_uri: &str, enabled: bool) -> Self {
+        Self::with_workspace_folders_and_capabilities(
+            workspace_uri,
+            &[workspace_uri.to_owned()],
+            true,
+            true,
+            true,
+            true,
+            enabled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn with_workspace_folders_and_capabilities(
         workspace_uri: &str,
         workspace_uris: &[String],
@@ -129,6 +144,7 @@ impl LspClient {
         supports_snippets: bool,
         supports_document_changes: bool,
         supports_quickfix_literals: bool,
+        incremental_ast_reuse: bool,
     ) -> Self {
         let mut capabilities = json!({
             "textDocument": {
@@ -157,6 +173,10 @@ impl LspClient {
             });
         }
         let mut child = Command::new(env!("CARGO_BIN_EXE_neolint-lsp"))
+            .env(
+                "NEOLINT_LSP_INCREMENTAL_AST_REUSE",
+                if incremental_ast_reuse { "1" } else { "0" },
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -3324,5 +3344,142 @@ fn editing_an_open_project_manifest_applies_unsaved_per_script_overrides() {
     );
 
     client.shutdown();
+    fs::remove_dir_all(workspace).unwrap();
+}
+
+/// Drive one revision through a server and return a JSON digest of the
+/// published diagnostics plus hover, definition, completion and code-action
+/// responses for stable positions in the edited script.
+fn revision_digest(
+    client: &mut LspClient,
+    root_uri: &str,
+    version: i32,
+    text: &str,
+    first: bool,
+) -> String {
+    if first {
+        client.send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": root_uri,
+                    "languageId": "lsl",
+                    "version": version,
+                    "text": text
+                }
+            }
+        }));
+    } else {
+        client.send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": root_uri, "version": version },
+                "contentChanges": [{ "text": text }]
+            }
+        }));
+    }
+    let published = client.receive_until(|message| is_publish(message, root_uri, Some(version)));
+    let publish = published
+        .iter()
+        .find(|message| is_publish(message, root_uri, Some(version)))
+        .expect("publish for the edited revision")
+        .clone();
+    let diagnostics = publish["params"]["diagnostics"].clone();
+
+    let (line, character) = position_of(text, text.find("bump(counter)").expect("bump call"));
+    let position = json!({
+        "textDocument": { "uri": root_uri },
+        "position": { "line": line, "character": character }
+    });
+    let mut digest = vec![diagnostics.clone()];
+    for (offset, method) in [
+        (20_000, "textDocument/hover"),
+        (20_001, "textDocument/definition"),
+        (20_002, "textDocument/completion"),
+    ] {
+        client.send(json!({
+            "jsonrpc": "2.0",
+            "id": offset + version,
+            "method": method,
+            "params": position
+        }));
+        let id = json!(offset + version);
+        let responses = client.receive_until(|message| message.get("id") == Some(&id));
+        digest.push(
+            responses
+                .iter()
+                .find(|message| message.get("id") == Some(&id))
+                .and_then(|message| message.get("result").cloned())
+                .unwrap_or(Value::Null),
+        );
+    }
+
+    if let Some(diagnostic) = diagnostics
+        .as_array()
+        .and_then(|diagnostics| {
+            diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic["code"] == "SEM041")
+        })
+        .cloned()
+    {
+        client.send(json!({
+            "jsonrpc": "2.0",
+            "id": 20_100 + version,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": root_uri },
+                "range": diagnostic["range"],
+                "context": { "diagnostics": [diagnostic], "only": ["quickfix"] }
+            }
+        }));
+        let id = json!(20_100 + version);
+        let responses = client.receive_until(|message| message.get("id") == Some(&id));
+        digest.push(
+            responses
+                .iter()
+                .find(|message| message.get("id") == Some(&id))
+                .and_then(|message| message.get("result").cloned())
+                .unwrap_or(Value::Null),
+        );
+    }
+    serde_json::to_string(&digest).unwrap()
+}
+
+#[test]
+fn incremental_ast_reuse_matches_full_analysis_over_the_real_server() {
+    let workspace = unique_workspace("lsp-incremental-server");
+    let root_path = workspace.join("main.lsl");
+    let root_uri = url::Url::from_file_path(&root_path).unwrap().to_string();
+    let workspace_uri = url::Url::from_directory_path(&workspace)
+        .unwrap()
+        .to_string();
+    let mut incremental = LspClient::with_incremental_ast_reuse(&workspace_uri, true);
+    let mut full = LspClient::with_incremental_ast_reuse(&workspace_uri, false);
+
+    let base = "integer counter;\ninteger value = 0;\n\ninteger bump(integer input) { return input + 1; }\n\nstring describe() { return \"v\"; }\n\ndefault {\n    state_entry() {\n        counter = bump(counter);\n        if (value = 1) { llOwnerSay(describe()); }\n    }\n}\n";
+    let revisions = [
+        base.to_owned(),
+        base.replace("input + 1", "input + counter"),
+        format!("// shifted\n\n{base}"),
+        base.replace(
+            "string describe() { return \"v\"; }",
+            "string describe() { return \"version\"; }\ninteger extra(integer x) { return x * 2; }",
+        ),
+        base.replace("state_entry() {", "state_entry() {\n        counter += 1;"),
+    ];
+    for (index, text) in revisions.iter().enumerate() {
+        let version = (index + 1) as i32;
+        let expected = revision_digest(&mut full, &root_uri, version, text, index == 0);
+        let actual = revision_digest(&mut incremental, &root_uri, version, text, index == 0);
+        assert_eq!(
+            actual, expected,
+            "incremental and full server behaviour differed at revision {index}"
+        );
+    }
+    incremental.shutdown();
+    full.shutdown();
     fs::remove_dir_all(workspace).unwrap();
 }
