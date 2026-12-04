@@ -32,7 +32,8 @@ LSP analysis:
 1. `AnalysisUnit::analyze_prepared_controlled` parsed it for AST syntax and
    semantic diagnostics.
 2. `build_script_symbol_index` lexed and parsed the same prepared text again for
-   hover, definition, completion and the `SEM041` quick fix.
+   hover, definition and completion; rule-provided safe quick fixes (currently
+   `SEM041`) travel with their diagnostics instead of the symbol index.
 
 `AnalysisUnit::analyze_with_config_cancellable_with_ast` now returns an internal
 `AstAnalysisProduct` containing:

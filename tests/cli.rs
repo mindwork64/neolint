@@ -3278,3 +3278,22 @@ fn fix_does_not_rewrite_diagnostics_without_a_rule_fix() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("SEM002"));
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn fix_does_not_edit_macro_expanded_assignment_conditions() {
+    let directory = temporary_directory();
+    fs::write(directory.join(".neolint.conf"), "preprocess = true\n").unwrap();
+    let source = directory.join("macro.lsl");
+    let contents = "#define CHECK (value = 1)\ninteger value = 0;\ndefault { state_entry() { if CHECK { value = 2; } } }\n";
+    fs::write(&source, contents).unwrap();
+    let output = run_args(&[
+        "--config",
+        directory.join(".neolint.conf").to_str().unwrap(),
+        "--fix",
+        source.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no safe fixes found"));
+    assert_eq!(fs::read_to_string(&source).unwrap(), contents);
+    fs::remove_dir_all(directory).unwrap();
+}
