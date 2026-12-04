@@ -307,12 +307,31 @@ Process RSS after each run (`VmRSS`, KiB):
 The retained parse adds no measurable RSS beyond run-to-run noise on these
 workloads; the estimated retained source is far below the 8 MiB per-root budget.
 
+Base-commit comparison (the same harness, same host and workloads, with
+`NEOLINT_LSP_BIN` pointing at a release `neolint-lsp` built from
+`4ab463f20caa76ccd59338a709ca4aa9597d07ff`; both mode columns are that binary,
+which has neither fragment reuse nor the shared parse product):
+
+| Run | Workload | Base median | Base p95 |
+|---|---|---|---|
+| 1 | plain-300-functions | 15.714 | 17.373 |
+| 1 | preprocessed-include | 7.084 | 7.914 |
+| 2 | plain-300-functions | 15.237 | 17.047 |
+| 2 | preprocessed-include | 6.574 | 7.250 |
+
 Interpretation:
 
-- The plain declaration/function workload shows a repeatable end-to-end median
-  improvement of roughly 4–6%. Parsing is a minority of total LSP reanalysis
-  time: preprocessing, whole-program semantics, source mapping and rebuilding
-  the editor index are always recomputed.
+- Against the base commit, the plain declaration/function workload improves by
+  roughly 12–14% in median end-to-end reanalysis time (about 13.2–13.7 ms vs
+  15.2–15.7 ms) and by more at p95. Part of that is the removed duplicate
+  lex/parse for editor indexing and part is fragment reuse.
+- Against the in-tree full-analysis fallback (which already shares one parse
+  product), the plain workload improves by roughly 4–6%. Parsing is a minority
+  of total LSP reanalysis time: preprocessing, whole-program semantics, source
+  mapping and rebuilding the editor index are always recomputed.
+- The include workload is roughly flat against the fallback and modestly faster
+  than the base commit. Preprocessing and whole-program passes dominate, and the
+  included functions are only a small part of the prepared buffer.
 - The include workload is flat within run-to-run variance. Preprocessing and
   whole-program passes dominate, and the included functions are only a small
   part of the prepared buffer.
