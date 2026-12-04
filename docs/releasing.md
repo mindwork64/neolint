@@ -1,9 +1,10 @@
 # Publishing a NeoLint release
 
 Release validation and publication are deliberately separated. Pushing a
-version tag starts Linux release validation on Jenkins. Windows release
-validation is dispatched manually and runs only on the Windows self-hosted
-runner. Neither build automatically publishes a GitHub Release.
+version tag starts Linux release validation on Jenkins and Windows release
+validation on the Windows self-hosted runner. The Windows job can also be
+re-dispatched manually against the same version tag after a failed or
+interrupted run. Neither build automatically publishes a GitHub Release.
 
 ## Current published baseline
 
