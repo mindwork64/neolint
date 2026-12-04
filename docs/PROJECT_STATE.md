@@ -22,6 +22,19 @@ tests and user-facing documentation; update this file at meaningful boundaries.
   completion and the safe `SEM041` quick fix. Marketplace publication is not
   configured; distribution is through the release VSIX.
 
+## CI migration — current state (2026-12-04)
+
+- PR [#160](https://github.com/mindwork64/neolint/pull/160), `ci: migrate Linux checks to Jenkins and split release runners`, is merged. Merge commit: `44acca087fd6a99b4527d7b5e0ba64c675fb3e3d`.
+- Local Jenkins on `eqstream` is the routine Linux quality gate and the Linux CLI/LSP release builder. The live controller is `https://jenkins.aeroflot2.ru/`, Jenkins home `/mnt/data_d/jenkins`.
+- Jenkins uses Node.js 24.22.1 with npm/npx 12.2.3. The bootstrap enforces Node 24.15+ within the 24.x line and npm/npx 12.x.
+- Jenkins commit statuses: `continuous-integration/jenkins/pr-head` for PR head revisions and `continuous-integration/jenkins/branch` for branch builds. The `main` PR ruleset requires the strict PR-head context.
+- The active ruleset is `Protect main — require CI`; deletion, non-fast-forward and pull-request protections remain enabled. The required check is `continuous-integration/jenkins/pr-head`; the bypass actor list is empty.
+- The Jenkins Organization Folder `mindwork64` currently indexes only `neolint` (`^neolint$`) and creates its Multibranch job from the root `Jenkinsfile`. Do not expand repository discovery without explicit authorization.
+- GitHub Actions retains only Pages deployment and tag-only Windows release packaging on the Windows self-hosted runner. Routine Linux CI, Linux release packaging and experimental CI are retired.
+- On 2026-12-04, 295 historical runs belonging to retired workflows were deleted (102 Rust CI, 12 Release artifacts, 181 Experimental Preprocessor AST CI). History for Pages and Windows release workflows was preserved. The published v1.3.0 Release and all six assets remain intact.
+- PR #160's final PR-head and branch statuses were successful; Jenkins `main` build #1 on merge commit `44acca0` also completed successfully.
+- Full operational detail: [`ci.md`](ci.md).
+
 ## Completed implementation
 
 - Phases 1–5 and 6A–6H: SourceManager/SourceMap, LSL and Firestorm
@@ -94,12 +107,11 @@ share the same prepared source and source map.
   [`preprocessor-ast.md`](architecture/preprocessor-ast.md).
 - Benchmark methodology and limitations are recorded in
   [`ast-stabilization.md`](architecture/ast-stabilization.md).
-- The v1.3.0 tag workflow run
-  [46217656078](https://github.com/mindwork64/neolint/actions/runs/46217656078)
-  completed successfully: Linux and Windows package builds, VSIX packaging,
-  checksum/archive validation and release smoke checks passed. Its automated
-  publish job was skipped (`publish=false`); the public GitHub Release was
-  published separately after asset verification.
+- The v1.3.0 release was published on 2026-11-29 after Linux/Windows package,
+  VSIX, checksum/archive and release smoke validation. The old combined
+  `Release artifacts` Actions workflow was retired during the CI migration;
+  its historical run record was intentionally removed on 2026-12-04. The
+  published release assets remain on the GitHub Release page.
 - The published Windows archive was also verified on the target Windows
   machine: checksum, CLI smoke test, LSP JSON-RPC lifecycle and archive
   validation passed. A later self-hosted verification build in run
