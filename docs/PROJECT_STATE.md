@@ -19,7 +19,8 @@ tests and user-facing documentation; update this file at meaningful boundaries.
 - Normal CLI and LSP analysis is local and offline-by-default. The language
   server is an adapter over the same Rust analysis API, not a second analyzer.
 - The VS Code extension provides live diagnostics, hover, definition,
-  completion and the safe `SEM041` quick fix. Marketplace publication is not
+  completion and rule-provided safe fixes (currently the `SEM041` quick fix).
+  Marketplace publication is not
   configured; distribution is through the release VSIX.
 
 ## CI migration — current state (2026-12-04)
@@ -93,6 +94,17 @@ tests and user-facing documentation; update this file at meaningful boundaries.
 
 ## Architecture
 
+Rule-provided safe fixes (#154): diagnostic rules attach typed `PreparedFix`
+edits to their finding; `AnalysisUnit` resolves each edit through a strict
+direct source-map check and produces a `Fix` in original-source coordinates.
+Only `Safe` fixes reach the LSP (`textDocument/codeAction` with versioned
+`WorkspaceEdit.documentChanges`) and the CLI (`--fix-dry-run` preview or
+`--fix` apply). `SEM041` is the first rule migrated; its "Mark assignment as
+intentional" action inserts parentheses and never rewrites `=` to `==`. The LSP
+offers no unversioned fallback; the CLI is read-only without fix flags, rejects
+stdin/legacy/compare fix modes, refuses stale or conflicting file packages, and
+writes atomically before reanalyzing the changed inputs.
+
 LSP incremental AST reuse: per-root retained clean top-level items; exact
 prepared bytes + token boundaries + parser options are the reuse key, and all
 upstream/semantic/index work is recomputed. Full parsing remains the fallback.
@@ -145,7 +157,7 @@ and diagnostic order follows the manifest. See [project-model.md](project-model.
 - The server provides standard LSP diagnostics, full-text synchronization,
   initialization/shutdown, cancellation-aware background analysis,
   dependency-scoped invalidation, multi-root workspace configuration, hover,
-  definition, completion and the safe SEM041 quick fix.
+  definition, completion and rule-provided safe fixes (currently SEM041).
 - Each open `.lsl` root has an independent analysis/configuration snapshot.
   Hover, definition and completion are scoped to that current root; there is no
   cross-file include navigation or workspace-wide symbol index.

@@ -5,6 +5,20 @@ checksums are published on the [GitHub Releases page](https://github.com/mindwor
 
 ## [Unreleased]
 
+### Added
+
+- A shared rule-provided fix API (`Fix`, `FixEdit`, `FixSafety`) with strict
+  source-map resolution, conflict validation and atomic application.
+- `SEM041` now provides the safe **Mark assignment as intentional** fix, which
+  adds grouping parentheses and never rewrites `=` to `==`.
+- CLI `--fix-dry-run` previews safe fixes to stderr without touching files;
+  `--fix` applies them atomically (AST engine only), reanalyzes the inputs and
+  reports diagnostics for the new content. Without these flags the CLI remains
+  strictly read-only.
+- LSP `textDocument/codeAction` now serves all rule-provided safe fixes as
+  versioned `documentChanges` edits; clients without versioned document changes
+  receive no action rather than an unsafe unversioned edit.
+
 ## [1.3.0] - 2026-11-29
 
 ### Added
