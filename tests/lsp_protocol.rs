@@ -154,7 +154,8 @@ impl LspClient {
             },
             "workspace": {
                 "workspaceEdit": { "documentChanges": supports_document_changes },
-                "workspaceFolders": true
+                "workspaceFolders": true,
+                "didChangeWatchedFiles": { "dynamicRegistration": true }
             }
         });
         if supports_quickfix_literals {
@@ -252,6 +253,10 @@ impl LspClient {
             initialize_result["result"]["capabilities"]["completionProvider"].is_object(),
             "the server must advertise textDocument/completion"
         );
+        assert_eq!(
+            initialize_result["result"]["capabilities"]["workspaceSymbolProvider"], true,
+            "the server must advertise workspace/symbol"
+        );
         if supports_quickfix_literals {
             assert_eq!(
                 initialize_result["result"]["capabilities"]["codeActionProvider"]
@@ -346,6 +351,20 @@ impl LspClient {
             .into_iter()
             .find(|message| message.get("id") == Some(&json!(id)))
             .expect("LSP request response")
+    }
+
+    fn request_workspace_symbols(&mut self, id: u64, query: &str) -> Value {
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "workspace/symbol",
+            "params": { "query": query }
+        }));
+        let messages = self.receive_until(|message| message.get("id") == Some(&json!(id)));
+        messages
+            .into_iter()
+            .find(|message| message.get("id") == Some(&json!(id)))
+            .expect("workspace symbol response")
     }
 
     fn assert_no_matching_message_for(
@@ -3864,6 +3883,718 @@ fn code_action_is_available_for_an_open_include_document_and_invalidated_on_chan
         json!([]),
         "a prior include revision must not expose a stale edit"
     );
+
+    client.shutdown();
+    fs::remove_dir_all(workspace).unwrap();
+}
+
+#[test]
+fn workspace_symbols_cover_multiple_open_roots_and_preserve_duplicate_ownership() {
+    let workspace = unique_workspace("workspace-symbols-open");
+    let scripts = workspace.join("Scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    let root_a = scripts.join("a.lsl");
+    let root_b = scripts.join("b.lsl");
+    let include = scripts.join("common.inc");
+    let text_a = "#include \"common.inc\"\ninteger shared_counter;\ninteger alpha_only() { return 1; }\ndefault { state_entry() {} }\nstate alpha_state { touch_start(key id) {} }\n";
+    let text_b = "#include \"common.inc\"\ninteger shared_counter;\ninteger beta_only() { return 2; }\ndefault { state_entry() {} }\nstate beta_state { touch_end(key id) {} }\n";
+    fs::write(&root_a, text_a).unwrap();
+    fs::write(&root_b, text_b).unwrap();
+    fs::write(&include, "integer shared_from_include;\n").unwrap();
+    fs::write(workspace.join(".neolint.conf"), "preprocess = true\n").unwrap();
+
+    let uri_a = url::Url::from_file_path(&root_a).unwrap().to_string();
+    let uri_b = url::Url::from_file_path(&root_b).unwrap().to_string();
+    let workspace_uri = url::Url::from_directory_path(&workspace)
+        .unwrap()
+        .to_string();
+    let mut client = LspClient::new(&workspace_uri);
+    for (uri, text) in [(&uri_a, text_a), (&uri_b, text_b)] {
+        client.send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": { "uri": uri, "languageId": "lsl", "version": 1, "text": text }
+            }
+        }));
+    }
+    client.receive_until(|message| is_publish(message, &uri_a, Some(1)));
+    client.receive_until(|message| is_publish(message, &uri_b, Some(1)));
+
+    let first = client.request_workspace_symbols(80, "shared_counter");
+    let symbols = first["result"].as_array().expect("workspace symbol array");
+    assert_eq!(
+        symbols.len(),
+        2,
+        "same-named declarations in separate roots stay distinct: {symbols:#?}"
+    );
+    let locations: Vec<_> = symbols
+        .iter()
+        .map(|symbol| symbol["location"]["uri"].as_str().unwrap())
+        .collect();
+    assert_eq!(locations, vec![uri_a.as_str(), uri_b.as_str()]);
+    assert!(symbols.iter().all(|symbol| symbol["kind"] == 13)); // LSP SymbolKind::VARIABLE
+    assert_eq!(symbols[0]["location"]["range"]["start"]["line"], 1);
+    assert_eq!(symbols[0]["location"]["range"]["start"]["character"], 8);
+    assert_eq!(symbols[0]["location"]["range"]["end"]["character"], 22);
+    assert!(symbols[0]["containerName"]
+        .as_str()
+        .unwrap()
+        .contains("Scripts/a.lsl"));
+    assert!(symbols[1]["containerName"]
+        .as_str()
+        .unwrap()
+        .contains("Scripts/b.lsl"));
+
+    let exact = client.request_workspace_symbols(81, "alpha_only");
+    assert_eq!(exact["result"].as_array().unwrap().len(), 1);
+    assert_eq!(exact["result"][0]["location"]["uri"], uri_a);
+    assert_eq!(exact["result"][0]["kind"], 12); // LSP SymbolKind::FUNCTION
+    let include_results = client.request_workspace_symbols(83, "shared_from_include");
+    let include_symbols = include_results["result"].as_array().unwrap();
+    assert_eq!(
+        include_symbols.len(),
+        2,
+        "included declarations retain each owning root context"
+    );
+    let include_uri = url::Url::from_file_path(&include).unwrap().to_string();
+    assert!(include_symbols
+        .iter()
+        .all(|symbol| symbol["location"]["uri"] == include_uri));
+    assert!(include_symbols.iter().all(|symbol| {
+        symbol["location"]["range"]["start"]["line"] == 0
+            && symbol["location"]["range"]["start"]["character"] == 8
+    }));
+    assert_ne!(
+        include_symbols[0]["containerName"],
+        include_symbols[1]["containerName"]
+    );
+    let default_symbols = client.request_workspace_symbols(86, "default");
+    assert_eq!(default_symbols["result"].as_array().unwrap().len(), 2);
+    assert!(default_symbols["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|symbol| symbol["kind"] == 3)); // LSP SymbolKind::NAMESPACE
+    let state_symbol = client.request_workspace_symbols(84, "alpha_state");
+    assert_eq!(state_symbol["result"].as_array().unwrap().len(), 1);
+    assert_eq!(state_symbol["result"][0]["kind"], 3); // LSP SymbolKind::NAMESPACE
+    let event_symbol = client.request_workspace_symbols(85, "touch_start");
+    assert_eq!(event_symbol["result"].as_array().unwrap().len(), 1);
+    assert_eq!(event_symbol["result"][0]["kind"], 24); // LSP SymbolKind::EVENT
+    assert!(event_symbol["result"][0]["containerName"]
+        .as_str()
+        .unwrap()
+        .ends_with("::alpha_state"));
+    let repeated = client.request_workspace_symbols(82, "shared_counter");
+    assert_eq!(
+        first["result"], repeated["result"],
+        "workspace ordering must be deterministic"
+    );
+
+    // An open include buffer replaces its disk contents in both independent
+    // roots; edits to that buffer replace both workspace-navigation entries.
+    let live_include = "integer live_include_symbol;\n";
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": { "uri": include_uri, "languageId": "lsl", "version": 1, "text": live_include }
+        }
+    }));
+    client.receive_until(|message| is_publish(message, &include_uri, Some(1)));
+    let mut live_symbols = Vec::new();
+    for id in 87..102 {
+        let response = client.request_workspace_symbols(id, "live_include_symbol");
+        live_symbols = response["result"].as_array().cloned().unwrap_or_default();
+        if live_symbols.len() == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        live_symbols.len(),
+        2,
+        "unsaved include declarations belong to both roots"
+    );
+    assert!(live_symbols
+        .iter()
+        .all(|symbol| symbol["location"]["uri"] == include_uri));
+
+    let edited_include = "integer edited_include_symbol;\n";
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": include_uri, "version": 2 },
+            "contentChanges": [{ "text": edited_include }]
+        }
+    }));
+    client.receive_until(|message| is_publish(message, &include_uri, Some(2)));
+    let mut edited_symbols = Vec::new();
+    for id in 102..117 {
+        let response = client.request_workspace_symbols(id, "edited_include_symbol");
+        edited_symbols = response["result"].as_array().cloned().unwrap_or_default();
+        if edited_symbols.len() == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        edited_symbols.len(),
+        2,
+        "editing an include must refresh both root indexes"
+    );
+    assert!(
+        client.request_workspace_symbols(117, "live_include_symbol")["result"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    client.shutdown();
+    fs::remove_dir_all(workspace).unwrap();
+}
+
+#[test]
+fn workspace_symbols_include_closed_project_roots_and_remove_deleted_roots() {
+    let workspace = unique_workspace("workspace-symbols-project");
+    let scripts = workspace.join("Scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    let root_a = scripts.join("a.lsl");
+    let root_b = scripts.join("b.lsl");
+    fs::write(
+        &root_a,
+        "integer project_shared;\ndefault { state_entry() {} }\n",
+    )
+    .unwrap();
+    fs::write(
+        &root_b,
+        "integer project_shared;\ndefault { state_entry() {} }\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("neolint.project"),
+        "script = Scripts/a.lsl\nscript = Scripts/b.lsl\n",
+    )
+    .unwrap();
+
+    let uri_a = url::Url::from_file_path(&root_a).unwrap().to_string();
+    let uri_b = url::Url::from_file_path(&root_b).unwrap().to_string();
+    let manifest_uri = url::Url::from_directory_path(&workspace)
+        .unwrap()
+        .to_string();
+    let mut client = LspClient::new(&manifest_uri);
+
+    let mut symbols = Vec::new();
+    for id in 90..110 {
+        let response = client.request_workspace_symbols(id, "project_shared");
+        symbols = response["result"].as_array().cloned().unwrap_or_default();
+        if symbols.len() == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        symbols.len(),
+        2,
+        "closed manifest roots must be indexed: {symbols:#?}"
+    );
+    assert_eq!(
+        symbols
+            .iter()
+            .map(|symbol| symbol["location"]["uri"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![uri_a.as_str(), uri_b.as_str()]
+    );
+
+    let renamed_path = scripts.join("renamed.lsl");
+    let renamed_uri = url::Url::from_file_path(&renamed_path).unwrap().to_string();
+    fs::rename(&root_a, &renamed_path).unwrap();
+    fs::write(
+        workspace.join("neolint.project"),
+        "script = Scripts/renamed.lsl\nscript = Scripts/b.lsl\n",
+    )
+    .unwrap();
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "workspace/didRenameFiles",
+        "params": { "files": [{ "oldUri": uri_a, "newUri": renamed_uri }] }
+    }));
+    let mut after_rename = Vec::new();
+    for id in 110..130 {
+        let response = client.request_workspace_symbols(id, "project_shared");
+        after_rename = response["result"].as_array().cloned().unwrap_or_default();
+        if after_rename.len() == 2
+            && after_rename
+                .iter()
+                .any(|symbol| symbol["location"]["uri"] == renamed_uri)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        after_rename.len(),
+        2,
+        "renamed project roots must be re-indexed"
+    );
+    assert!(after_rename
+        .iter()
+        .all(|symbol| symbol["location"]["uri"] != uri_a));
+
+    fs::remove_file(&renamed_path).unwrap();
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "workspace/didDeleteFiles",
+        "params": { "files": [{ "uri": renamed_uri }] }
+    }));
+    let mut after_delete = Vec::new();
+    for id in 130..150 {
+        let response = client.request_workspace_symbols(id, "project_shared");
+        after_delete = response["result"].as_array().cloned().unwrap_or_default();
+        if after_delete.len() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        after_delete.len(),
+        1,
+        "deleted project roots must be removed from the index"
+    );
+    assert_eq!(after_delete[0]["location"]["uri"], uri_b);
+
+    client.shutdown();
+    fs::remove_dir_all(workspace).unwrap();
+}
+
+#[test]
+fn workspace_symbols_use_unsaved_buffers_and_remove_closed_non_project_roots() {
+    let workspace = unique_workspace("workspace-symbols-unsaved");
+    let root = workspace.join("scratch.lsl");
+    let uri = url::Url::from_file_path(&root).unwrap().to_string();
+    let workspace_uri = url::Url::from_directory_path(&workspace)
+        .unwrap()
+        .to_string();
+    let mut client = LspClient::new(&workspace_uri);
+    let original = "integer original_name;\ndefault { state_entry() {} }\n";
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": { "uri": uri, "languageId": "lsl", "version": 1, "text": original }
+        }
+    }));
+    client.receive_until(|message| is_publish(message, &uri, Some(1)));
+    assert_eq!(
+        client.request_workspace_symbols(140, "original_name")["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let updated = "integer unsaved_name;\ndefault { state_entry() {} }\n";
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{ "text": updated }]
+        }
+    }));
+    client.receive_until(|message| is_publish(message, &uri, Some(2)));
+    assert_eq!(
+        client.request_workspace_symbols(141, "unsaved_name")["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        client.request_workspace_symbols(142, "original_name")["result"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didClose",
+        "params": { "textDocument": { "uri": uri } }
+    }));
+    assert!(
+        client.request_workspace_symbols(143, "unsaved_name")["result"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    client.shutdown();
+    fs::remove_dir_all(workspace).unwrap();
+}
+
+#[test]
+fn workspace_symbol_index_tracks_workspace_folder_addition_and_removal() {
+    let workspace_a = unique_workspace("workspace-symbol-folder-a");
+    let workspace_b = unique_workspace("workspace-symbol-folder-b");
+    let root_a = workspace_a.join("a.lsl");
+    let root_b = workspace_b.join("b.lsl");
+    fs::write(
+        &root_a,
+        "integer folder_symbol;\ndefault { state_entry() {} }\n",
+    )
+    .unwrap();
+    fs::write(
+        &root_b,
+        "integer folder_symbol;\ndefault { state_entry() {} }\n",
+    )
+    .unwrap();
+    fs::write(workspace_a.join("neolint.project"), "script = a.lsl\n").unwrap();
+    fs::write(workspace_b.join("neolint.project"), "script = b.lsl\n").unwrap();
+
+    let workspace_a_uri = url::Url::from_directory_path(&workspace_a)
+        .unwrap()
+        .to_string();
+    let workspace_b_uri = url::Url::from_directory_path(&workspace_b)
+        .unwrap()
+        .to_string();
+    let root_a_uri = url::Url::from_file_path(&root_a).unwrap().to_string();
+    let root_b_uri = url::Url::from_file_path(&root_b).unwrap().to_string();
+    let mut client = LspClient::with_workspace_folders(std::slice::from_ref(&workspace_a_uri));
+
+    let mut symbols = Vec::new();
+    for id in 160..180 {
+        let response = client.request_workspace_symbols(id, "folder_symbol");
+        symbols = response["result"].as_array().cloned().unwrap_or_default();
+        if symbols.len() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        symbols.len(),
+        1,
+        "the initial workspace folder must contribute its declared root"
+    );
+    assert_eq!(symbols[0]["location"]["uri"], root_a_uri);
+
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "workspace/didChangeWorkspaceFolders",
+        "params": {
+            "event": {
+                "added": [{ "uri": workspace_b_uri, "name": "workspace-1" }],
+                "removed": []
+            }
+        }
+    }));
+    let mut added = Vec::new();
+    for id in 180..200 {
+        let response = client.request_workspace_symbols(id, "folder_symbol");
+        added = response["result"].as_array().cloned().unwrap_or_default();
+        if added.len() == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        added.len(),
+        2,
+        "a newly added folder must contribute its declared root"
+    );
+    assert!(added
+        .iter()
+        .any(|symbol| symbol["location"]["uri"] == root_b_uri));
+
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "workspace/didChangeWorkspaceFolders",
+        "params": {
+            "event": {
+                "added": [],
+                "removed": [{ "uri": workspace_b_uri, "name": "workspace-1" }]
+            }
+        }
+    }));
+    let mut remaining = Vec::new();
+    for id in 200..220 {
+        let response = client.request_workspace_symbols(id, "folder_symbol");
+        remaining = response["result"].as_array().cloned().unwrap_or_default();
+        if remaining.len() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        remaining.len(),
+        1,
+        "removed workspace folders must evict closed project roots"
+    );
+    assert_eq!(remaining[0]["location"]["uri"], root_a_uri);
+    assert_ne!(remaining[0]["location"]["uri"], root_b_uri);
+
+    client.shutdown();
+    fs::remove_dir_all(workspace_a).unwrap();
+    fs::remove_dir_all(workspace_b).unwrap();
+}
+
+#[test]
+fn closed_project_roots_keep_per_script_preprocessor_configuration() {
+    let workspace = unique_workspace("workspace-symbols-script-config");
+    let scripts = workspace.join("Scripts");
+    let config_dir = workspace.join(".neolint");
+    fs::create_dir_all(&scripts).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+
+    let root_a = scripts.join("a.lsl");
+    let root_b = scripts.join("b.lsl");
+    let include_a = scripts.join("a.inc");
+    fs::write(
+        &root_a,
+        "#include \"a.inc\"\ndefault { state_entry() {} }\n",
+    )
+    .unwrap();
+    fs::write(
+        &root_b,
+        "integer other_project_global;\ndefault { state_entry() {} }\n",
+    )
+    .unwrap();
+    fs::write(&include_a, "integer script_config_symbol;\n").unwrap();
+    fs::write(config_dir.join("a.conf"), "preprocess = true\n").unwrap();
+    fs::write(
+        workspace.join("neolint.project"),
+        concat!(
+            "script = Scripts/a.lsl\n",
+            "script = Scripts/b.lsl\n",
+            "script_config = Scripts/a.lsl => .neolint/a.conf\n",
+        ),
+    )
+    .unwrap();
+
+    let workspace_uri = url::Url::from_directory_path(&workspace)
+        .unwrap()
+        .to_string();
+    let include_uri = url::Url::from_file_path(&include_a).unwrap().to_string();
+    let mut client = LspClient::new(&workspace_uri);
+    let mut symbols = Vec::new();
+    for id in 200..220 {
+        let response = client.request_workspace_symbols(id, "script_config_symbol");
+        symbols = response["result"].as_array().cloned().unwrap_or_default();
+        if !symbols.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        symbols.len(),
+        1,
+        "the per-script preprocessing overlay must be applied to its closed root"
+    );
+    assert_eq!(symbols[0]["location"]["uri"], include_uri);
+    assert_eq!(symbols[0]["containerName"], root_a.display().to_string());
+
+    client.shutdown();
+    fs::remove_dir_all(workspace).unwrap();
+}
+
+#[test]
+fn workspace_symbols_restore_disk_snapshot_when_a_project_root_closes() {
+    let workspace = unique_workspace("workspace-symbols-project-close");
+    let root = workspace.join("root.lsl");
+    let disk_text = "integer disk_project_symbol;\ndefault { state_entry() {} }\n";
+    fs::write(&root, disk_text).unwrap();
+    fs::write(workspace.join("neolint.project"), "script = root.lsl\n").unwrap();
+
+    let workspace_uri = url::Url::from_directory_path(&workspace)
+        .unwrap()
+        .to_string();
+    let root_uri = url::Url::from_file_path(&root).unwrap().to_string();
+    let mut client = LspClient::new(&workspace_uri);
+    let mut symbols = Vec::new();
+    for id in 220..235 {
+        let response = client.request_workspace_symbols(id, "disk_project_symbol");
+        symbols = response["result"].as_array().cloned().unwrap_or_default();
+        if symbols.len() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        symbols.len(),
+        1,
+        "closed project roots must be available before opening the file"
+    );
+
+    let unsaved_text = "integer unsaved_project_symbol;\ndefault { state_entry() {} }\n";
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": { "uri": root_uri, "languageId": "lsl", "version": 2, "text": unsaved_text }
+        }
+    }));
+    client.receive_until(|message| is_publish(message, &root_uri, Some(2)));
+    assert_eq!(
+        client.request_workspace_symbols(235, "unsaved_project_symbol")["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        client.request_workspace_symbols(236, "disk_project_symbol")["result"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didClose",
+        "params": { "textDocument": { "uri": root_uri } }
+    }));
+    let mut restored = Vec::new();
+    for id in 237..252 {
+        let response = client.request_workspace_symbols(id, "disk_project_symbol");
+        restored = response["result"].as_array().cloned().unwrap_or_default();
+        if restored.len() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        restored.len(),
+        1,
+        "closing a project root must restore its disk snapshot"
+    );
+    assert_eq!(restored[0]["location"]["uri"], root_uri);
+    assert!(
+        client.request_workspace_symbols(252, "unsaved_project_symbol")["result"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    client.shutdown();
+    fs::remove_dir_all(workspace).unwrap();
+}
+
+#[test]
+fn watched_file_changes_refresh_closed_project_roots_and_included_dependencies() {
+    let workspace = unique_workspace("workspace-symbols-watched-files");
+    let scripts = workspace.join("Scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    let root = scripts.join("root.lsl");
+    let include = scripts.join("shared.inc");
+    fs::write(
+        &root,
+        "#include \"shared.inc\"\ndefault { state_entry() {} }\n",
+    )
+    .unwrap();
+    fs::write(&include, "integer before_watch;\n").unwrap();
+    fs::write(workspace.join(".neolint.conf"), "preprocess = true\n").unwrap();
+    fs::write(
+        workspace.join("neolint.project"),
+        "config = .neolint.conf\nscript = Scripts/root.lsl\n",
+    )
+    .unwrap();
+
+    let workspace_uri = url::Url::from_directory_path(&workspace)
+        .unwrap()
+        .to_string();
+    let root_uri = url::Url::from_file_path(&root).unwrap().to_string();
+    let include_uri = url::Url::from_file_path(&include).unwrap().to_string();
+    let mut client = LspClient::new(&workspace_uri);
+    let registration = client.receive_until(|message| {
+        message.get("method") == Some(&json!("client/registerCapability"))
+    });
+    let request = registration
+        .iter()
+        .find(|message| message.get("method") == Some(&json!("client/registerCapability")))
+        .unwrap();
+    assert_eq!(
+        request["params"]["registrations"][0]["method"],
+        "workspace/didChangeWatchedFiles"
+    );
+    assert_eq!(
+        request["params"]["registrations"][0]["registerOptions"]["watchers"][0]["globPattern"],
+        "**/*"
+    );
+
+    let mut before = Vec::new();
+    for id in 260..360 {
+        let response = client.request_workspace_symbols(id, "before_watch");
+        before = response["result"].as_array().cloned().unwrap_or_default();
+        if before.len() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        before.len(),
+        1,
+        "the initial closed project root should be indexed"
+    );
+
+    fs::write(&include, "integer after_include_watch;\n").unwrap();
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "workspace/didChangeWatchedFiles",
+        "params": {
+            "changes": [{ "uri": include_uri, "type": 2 }]
+        }
+    }));
+    let mut after_include = Vec::new();
+    for id in 275..290 {
+        let response = client.request_workspace_symbols(id, "after_include_watch");
+        after_include = response["result"].as_array().cloned().unwrap_or_default();
+        if after_include.len() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        after_include.len(),
+        1,
+        "a watched include change must refresh dependent closed roots"
+    );
+    assert_eq!(after_include[0]["location"]["uri"], include_uri);
+    assert!(
+        client.request_workspace_symbols(290, "before_watch")["result"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    fs::write(
+        &root,
+        "#include \"shared.inc\"\ninteger after_root_watch;\ndefault { state_entry() {} }\n",
+    )
+    .unwrap();
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "workspace/didChangeWatchedFiles",
+        "params": {
+            "changes": [{ "uri": root_uri, "type": 2 }]
+        }
+    }));
+    let mut after_root = Vec::new();
+    for id in 291..306 {
+        let response = client.request_workspace_symbols(id, "after_root_watch");
+        after_root = response["result"].as_array().cloned().unwrap_or_default();
+        if after_root.len() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        after_root.len(),
+        1,
+        "a watched project-root change must replace its disk snapshot"
+    );
+    assert_eq!(after_root[0]["location"]["uri"], root_uri);
 
     client.shutdown();
     fs::remove_dir_all(workspace).unwrap();
