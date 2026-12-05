@@ -25,20 +25,26 @@ mapping are also listed in [data/README.md](../data/README.md).
 
 | Target row ID | Target selector | Compiler/runtime | Catalogue | Live status |
 | --- | --- | --- | --- | --- |
-| `sl-mono` | `second-life-mono` | Second Life / Mono | Linden Lab LSL definitions | Not run |
-| `sl-lso` | `second-life-lso` | Second Life / LSO | Linden Lab LSL definitions | Not run |
-| `sl-luau` | `second-life-luau` | Second Life / LSL-on-Luau | Linden Lab LSL definitions | Not run |
-| `opensim-xengine-api20` | `opensim-xengine` | OpenSim 0.9.2.2Dev / XEngine | XEngine API20 | Not run; historical |
-| `opensim-yengine-api20` | `opensim-yengine` | OpenSim 0.9.2.2Dev / YEngine | YEngine API20 | Not run |
-| `opensim-yengine-api22` | `opensim-yengine` | OpenSim 0.9.3.0Dev / YEngine | YEngine API22 | Not run |
-| `opensim-yengine-api23` | `opensim-yengine` | OpenSim 0.9.3.1Dev / YEngine | YEngine API23 | Not run |
-| `opensim-yengine-api24` | `opensim-yengine` | Pinned development snapshot / YEngine | YEngine API24 | Not run |
+| `sl-mono` | `second-life-mono` | Second Life / Mono | Linden Lab LSL definitions | Not recorded (owner-reported pass; metadata pending) |
+| `sl-lso` | `second-life-lso` | Second Life / LSO | Linden Lab LSL definitions | Not recorded (owner-reported pass; metadata pending) |
+| `sl-luau` | `second-life-luau` | Second Life / LSL-on-Luau | Linden Lab LSL definitions | Not recorded (owner-reported pass; metadata pending) |
+| `opensim-xengine-api20` | `opensim-xengine` | OpenSim 0.9.2.2Dev / XEngine | XEngine API20 | Not recorded (owner-reported pass; historical build metadata pending) |
+| `opensim-yengine-api20` | `opensim-yengine` | OpenSim 0.9.2.2Dev / YEngine | YEngine API20 | Not recorded (owner-reported pass; metadata pending) |
+| `opensim-yengine-api22` | `opensim-yengine` | OpenSim 0.9.3.0Dev / YEngine | YEngine API22 | Not recorded (owner-reported pass; metadata pending) |
+| `opensim-yengine-api23` | `opensim-yengine` | OpenSim 0.9.3.1Dev / YEngine | YEngine API23 | Not recorded (owner-reported pass; metadata pending) |
+| `opensim-yengine-api24` | `opensim-yengine` | Pinned development snapshot / YEngine | YEngine API24 | Not recorded (owner-reported pass; metadata pending) |
 
-“Not run” means that no target-wide live result with the required exact
-runtime/compiler build identifiers is recorded. It is not a pass. XEngine was
-removed from the OpenSimulator 0.9.3.0 release line; the historical 0.9.2.2
-target remains in the static matrix, but a matching live environment may no
-longer be available. The [OpenSimulator scripting documentation](https://opensimulator.dev/wiki/Scripting_Documentation)
+A matrix value of `not_run` means that no target-wide live result with the
+required exact runtime/compiler build identifiers has been committed as a
+run-record JSON file. It is not a pass and does not override a separately
+reported test outcome. On 2026-12-05, the project owner reported that all
+in-world checks in this runbook passed. That owner-reported outcome is recorded
+in PR #166 and Issue #157, but the per-target run records and exact environment
+metadata are still pending; the matrix therefore remains `not_run` until the
+evidence is committed. XEngine was removed from the OpenSimulator 0.9.3.0
+release line; the historical 0.9.2.2 target remains in the static matrix, but a
+matching live environment may no longer be available. The
+[OpenSimulator scripting documentation](https://opensimulator.dev/wiki/Scripting_Documentation)
 describes the XEngine/YEngine transition.
 
 The previously recorded Firestorm 6.6.17.70368 Lazy List compile/runtime
@@ -238,8 +244,13 @@ Issue #157 can be closed once:
   `untestable` rows instead of leaving everything at `not_run`.
 
 This PR adds the corpus, filtering, automated static baseline and this
-step-by-step runbook. It does **not** claim that a person has already carried
-out the in-world checks.
+step-by-step runbook. The project owner reported on 2026-12-05 that all
+in-world checks passed. This confirmation is not yet a substitute for the
+per-target records required above: exact simulator/compiler/viewer/OS builds,
+configuration, corpus hashes and per-fixture compile/runtime observations
+must still be committed under
+`compatibility/target-profiles/results/<target-row-id>.json`. Until then, the
+matrix intentionally retains `not_run`, and Issue #157 remains open.
 
 ## Fixture corpus and static baseline
 
