@@ -18,6 +18,9 @@ checksums are published on the [GitHub Releases page](https://github.com/mindwor
 - LSP `textDocument/codeAction` now serves all rule-provided safe fixes as
   versioned `documentChanges` edits; clients without versioned document changes
   receive no action rather than an unsafe unversioned edit.
+- Added a versioned target/compiler compatibility fixture matrix, a reproducible
+  NeoLint static-baseline runner, and a live-run record template that keeps
+  static catalogue coverage distinct from actual simulator/compiler evidence.
 
 ## [1.3.0] - 2026-11-29
 

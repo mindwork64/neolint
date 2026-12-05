@@ -84,6 +84,10 @@ neolint --dialect firestorm --target second-life-mono script.lsl
 neolint --target opensim-yengine --ossl-function osGetAgentIP script.lsl
 ```
 
+The pinned API snapshots describe NeoLint's static analysis surface, not
+live compiler compatibility. See [target-compatibility.md](target-compatibility.md)
+for the per-version fixture matrix and live-result requirements.
+
 Firestorm is not a runtime. Combining `--dialect firestorm` with an OpenSim
 target does not mean that OpenSim implements every Firestorm extension; it
 only selects the source preprocessor dialect independently of the selected

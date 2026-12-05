@@ -97,6 +97,8 @@ PR [#160](https://github.com/mindwork64/neolint/pull/160), `ci: migrate Linux ch
 
 On PR head `ebea3c1e36301c61ea41e193e22d5023ce763a34`, both Jenkins commit-status contexts completed successfully. The PR pipeline passed Rust formatting/Clippy, debug and release tests, LSP smoke, Rust 1.75 MSRV, Rustdoc, Astro/Starlight (18 pages), Python metadata tests (41), documentation tests (12), npm audit (0 vulnerabilities), VS Code type-check/compile/package and VSIX validation. The Jenkins build for the merge commit on `main` also completed successfully (Multibranch `main` build #1).
 
+The target-profile compatibility matrix now has a dedicated Jenkins baseline step: it builds the CLI, runs all 40 target/API × fixture combinations, and archives `target/target-compatibility/neolint-baseline.json` with fingerprinting enabled. This is static NeoLint evidence only; it does not compile scripts in Second Life or OpenSimulator. Live statuses remain `not_run` until exact runtime/compiler runs are recorded.
+
 The active protection ruleset now requires only the Jenkins PR-head context. The temporary administrative ruleset bypass used to remove the obsolete required check was removed immediately after merge; the final bypass list is empty.
 
 NeoLint v1.3.0 is already published at the [GitHub Release](https://github.com/mindwork64/neolint/releases/tag/v1.3.0). The v1.3.0 release and its Linux/Windows archives, VSIX and SHA-256 sidecars are separate from CI run history and remain available.

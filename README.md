@@ -130,6 +130,7 @@ Use this as the map to the project docs. The README stays deliberately concise; 
 | Get live LSL diagnostics in VS Code, including a Firestorm external-editor workflow | **[VS Code language server](docs/language-server.md)** |
 | Understand a diagnostic or decide how to fix it | **[Diagnostic reference](docs/diagnostics.md)** |
 | Check which LSL constructs are supported | **[Language support](docs/language-support.md)** |
+| Review target compiler/runtime compatibility evidence | **[Target compatibility matrix](docs/target-compatibility.md)** |
 | Use Firestorm preprocessing and syntax extensions | **[Firestorm preprocessor](docs/firestorm-preprocessor.md)** |
 | Diagnose installation or invocation problems | **[Troubleshooting](docs/troubleshooting.md)** |
 | Review the current implementation and verified status | **[Project state](docs/PROJECT_STATE.md)** |

@@ -108,7 +108,9 @@ reachability. Second Life Mono, LSO and LSL-on-Luau currently share the
 canonical Linden Lab API metadata; runtime-specific compiler behavior is
 only enabled where independently confirmed. Static catalogue tests pass, but
 no connected Second Life Viewer/OpenSim simulator was available for in-world
-execution verification.
+execution verification. The reproducible fixture corpus, per-version matrix
+and live-run recording requirements are documented in
+[target-compatibility.md](target-compatibility.md).
 
 The rule skips malformed state-change statements, incomplete function bodies,
 unreliable lexical/preprocessor units, and inputs exceeding its bounded
