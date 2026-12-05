@@ -36,20 +36,29 @@ use lsp_types::{
     FileOperationRegistrationOptions, Hover, HoverContents, HoverProviderCapability,
     InitializeParams, InsertTextFormat, Location, MarkupContent, MarkupKind, MessageType, OneOf,
     OptionalVersionedTextDocumentIdentifier, Position, PublishDiagnosticsParams, Range,
-    RenameFilesParams, ServerCapabilities, TextDocumentEdit, TextDocumentPositionParams,
-    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions, TextEdit, Url,
-    WorkspaceEdit, WorkspaceFileOperationsServerCapabilities, WorkspaceFolder,
-    WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities,
+    RenameFilesParams, ServerCapabilities, SymbolInformation, SymbolKind as LspSymbolKind,
+    TextDocumentEdit, TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind,
+    TextDocumentSyncOptions, TextEdit, Url, WorkspaceEdit,
+    WorkspaceFileOperationsServerCapabilities, WorkspaceFolder, WorkspaceFoldersServerCapabilities,
+    WorkspaceServerCapabilities, WorkspaceSymbolParams,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 const SERVER_NAME: &str = "NeoLint";
+const MAX_PROJECT_ROOTS: usize = 128;
+const MAX_PROJECT_MANIFEST_BYTES: u64 = 256 * 1024;
+const MAX_PROJECT_ROOT_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_PROJECT_ROOT_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_SYMBOLS_PER_ROOT: usize = 4_096;
+const MAX_WORKSPACE_SYMBOL_RESULTS: usize = 2_000;
+const MAX_WORKSPACE_SYMBOL_SCAN: usize = 100_000;
 
 /// Run the NeoLint language server over standard input/output.
 ///
@@ -138,6 +147,13 @@ pub fn run_stdio() -> Result<(), Box<dyn Error + Send + Sync>> {
         .as_ref()
         .and_then(|workspace| workspace.workspace_folders)
         .unwrap_or(false);
+    let watched_file_registration_supported = initialize_params
+        .capabilities
+        .workspace
+        .as_ref()
+        .and_then(|workspace| workspace.did_change_watched_files.as_ref())
+        .and_then(|watched_files| watched_files.dynamic_registration)
+        .unwrap_or(false);
     let has_file_operations = server_file_operations.as_ref().is_some_and(|operations| {
         operations.did_create.is_some()
             || operations.did_rename.is_some()
@@ -176,6 +192,7 @@ pub fn run_stdio() -> Result<(), Box<dyn Error + Send + Sync>> {
                 ..Default::default()
             }),
         ),
+        workspace_symbol_provider: Some(OneOf::Left(true)),
         workspace,
         ..Default::default()
     };
@@ -187,23 +204,54 @@ pub fn run_stdio() -> Result<(), Box<dyn Error + Send + Sync>> {
         },
     });
     connection.initialize_finish(initialize_id, initialize_result)?;
+    if watched_file_registration_supported {
+        connection
+            .sender
+            .send(Message::Request(lsp_server::Request {
+                id: lsp_server::RequestId::from(99_153),
+                method: "client/registerCapability".to_owned(),
+                params: json!({
+                    "registrations": [{
+                        "id": "neolint-workspace-file-watchers",
+                        "method": "workspace/didChangeWatchedFiles",
+                        "registerOptions": {
+                            "watchers": [{ "globPattern": "**/*", "kind": 7 }]
+                        }
+                    }]
+                }),
+            }))?;
+    }
 
     eprintln!("{SERVER_NAME} LSP initialized");
 
     let mut state = ServerState {
         workspace_folders,
         known_workspace_folders,
+        open_documents: HashSet::new(),
+        project_roots: HashSet::new(),
         config_path: options.config_path,
         configuration_errors_by_root: HashMap::new(),
         documents: Arc::new(HashMap::new()),
         published_by_root: HashMap::new(),
         symbols_by_root: HashMap::new(),
+        workspace_symbols_by_root: HashMap::new(),
         dependencies_by_root: HashMap::new(),
         dependency_tracking_incomplete_by_root: HashSet::new(),
         next_revision: 0,
         workspace_revision: 0,
     };
+    let initial_project_roots = refresh_project_roots(&mut state);
     let mut worker = AnalysisWorker::new()?;
+    let mut initial_roots: Vec<_> = state
+        .documents
+        .keys()
+        .filter(|uri| is_lsl_document(uri))
+        .cloned()
+        .collect();
+    initial_roots.extend(initial_project_roots.changed);
+    initial_roots.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    initial_roots.dedup();
+    schedule_roots(&connection, &mut state, &worker, initial_roots)?;
 
     loop {
         select! {
@@ -296,6 +344,11 @@ struct ServerState {
     /// removed workspace from being mistaken for a Firestorm external copy
     /// when only one unrelated workspace folder remains.
     known_workspace_folders: HashSet<PathBuf>,
+    /// URIs currently opened by the client. `documents` also contains bounded
+    /// disk snapshots for explicitly declared project roots.
+    open_documents: HashSet<Url>,
+    /// Root scripts declared by workspace `neolint.project` manifests.
+    project_roots: HashSet<Url>,
     /// Optional config overlay from the extension, resolved against each
     /// document's selected workspace folder.
     config_path: Option<PathBuf>,
@@ -309,6 +362,9 @@ struct ServerState {
     /// Parsed symbol metadata is replaced atomically with each accepted root
     /// analysis and discarded as soon as a newer analysis is scheduled.
     symbols_by_root: HashMap<Url, CachedScriptSymbols>,
+    /// Compact navigation-only entries retained for both open and declared
+    /// project roots. Closed roots do not retain their full semantic index.
+    workspace_symbols_by_root: HashMap<Url, CachedWorkspaceSymbols>,
     /// Source documents actually loaded by each root's most recent analysis.
     dependencies_by_root: HashMap<Url, HashSet<PathBuf>>,
     /// Roots whose dependency index exceeded its path budget; changes to any
@@ -327,6 +383,7 @@ struct AnalysisTask {
     root_revision: u64,
     workspace_revision: u64,
     documents: Arc<HashMap<Url, DocumentState>>,
+    open_documents: HashSet<Url>,
     config: LintConfig,
     configuration_dependencies: HashSet<PathBuf>,
 }
@@ -371,6 +428,12 @@ struct CachedScriptSymbols {
     fixes: Vec<RootFix>,
 }
 
+struct CachedWorkspaceSymbols {
+    version: i32,
+    revision: u64,
+    entries: Vec<WorkspaceSymbolEntry>,
+}
+
 #[derive(Debug, PartialEq)]
 struct ScriptSymbolIndex {
     /// Identifier occurrences mapped back to the open root buffer. Building
@@ -392,6 +455,24 @@ struct ScriptSymbolIndex {
     function_snippets: HashMap<usize, String>,
     /// Plain-text calls used when the client does not support snippets.
     function_plain_calls: HashMap<usize, String>,
+    /// Workspace-navigation declarations owned by this root analysis.
+    /// Entries are never merged into another root's semantic symbol table.
+    workspace_symbols: Vec<WorkspaceSymbolEntry>,
+}
+
+struct SymbolLocationContext<'a> {
+    root_uri: &'a Url,
+    source_files: &'a [Arc<SourceFile>],
+    open_paths: &'a HashMap<PathBuf, Url>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct WorkspaceSymbolEntry {
+    root_uri: Url,
+    name: String,
+    kind: LspSymbolKind,
+    location: Location,
+    container_name: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -507,6 +588,7 @@ impl Drop for AnalysisWorker {
 fn make_analysis_task(
     root_uri: Url,
     documents: Arc<HashMap<Url, DocumentState>>,
+    open_documents: HashSet<Url>,
     config: LintConfig,
     configuration_dependencies: HashSet<PathBuf>,
     workspace_revision: u64,
@@ -518,6 +600,7 @@ fn make_analysis_task(
         root_revision: root.revision,
         workspace_revision,
         documents,
+        open_documents,
         config,
         configuration_dependencies,
     })
@@ -674,6 +757,7 @@ fn analysis_worker_loop(
                 .expect("analysis task root document"),
             &task.config,
             task.documents.as_ref(),
+            &task.open_documents,
             &cancellation,
             reuse.as_mut().and_then(Arc::get_mut),
             reuse_enabled,
@@ -914,15 +998,61 @@ fn apply_config_layer(
     Ok(())
 }
 
+/// Read one UTF-8 source with a hard byte ceiling, including when the file
+/// grows after metadata inspection. The extra byte distinguishes an exact-size
+/// file from an oversized one without reading unbounded input.
+fn read_bounded_utf8(path: &Path, max_bytes: u64, description: &str) -> Result<String, String> {
+    let file = fs::File::open(path)
+        .map_err(|error| format!("cannot open {description} '{}': {error}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {description} '{}': {error}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "{description} '{}' exceeds the {} byte indexing limit",
+            path.display(),
+            max_bytes
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| {
+        format!(
+            "{description} '{}' is not valid UTF-8: {error}",
+            path.display()
+        )
+    })
+}
+
 fn load_project_manifest(
     path: &Path,
     open_documents: &HashMap<Url, DocumentState>,
 ) -> Result<ProjectManifest, String> {
-    if let Some(source) = open_document_text_for_path(path, open_documents) {
-        ProjectManifest::parse(path, source)
+    let source = if let Some(source) = open_document_text_for_path(path, open_documents) {
+        source.to_owned()
     } else {
-        ProjectManifest::load(path)
+        let metadata = fs::metadata(path).map_err(|error| {
+            format!(
+                "cannot inspect project manifest '{}': {error}",
+                path.display()
+            )
+        })?;
+        if metadata.len() > MAX_PROJECT_MANIFEST_BYTES {
+            return Err(format!(
+                "project manifest '{}' exceeds the {} byte indexing limit",
+                path.display(),
+                MAX_PROJECT_MANIFEST_BYTES
+            ));
+        }
+        read_bounded_utf8(path, MAX_PROJECT_MANIFEST_BYTES, "project manifest")?
+    };
+    if source.len() as u64 > MAX_PROJECT_MANIFEST_BYTES {
+        return Err(format!(
+            "project manifest '{}' exceeds the {} byte indexing limit",
+            path.display(),
+            MAX_PROJECT_MANIFEST_BYTES
+        ));
     }
+    ProjectManifest::parse(path, &source)
 }
 
 fn load_config_file_with_overlays(
@@ -1018,6 +1148,19 @@ fn handle_notification(
     notification: Notification,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     match notification.method.as_str() {
+        "workspace/didChangeWatchedFiles" => {
+            let params: lsp_types::DidChangeWatchedFilesParams =
+                serde_json::from_value(notification.params)?;
+            let relevant: Vec<_> = params
+                .changes
+                .into_iter()
+                .map(|event| event.uri)
+                .filter(|uri| is_relevant_watched_file_change(state, uri))
+                .collect();
+            if !relevant.is_empty() {
+                schedule_file_operation_roots(connection, state, worker, relevant)?;
+            }
+        }
         "workspace/didChangeWorkspaceFolders" => {
             let params: DidChangeWorkspaceFoldersParams =
                 serde_json::from_value(notification.params)?;
@@ -1042,13 +1185,14 @@ fn handle_notification(
             state
                 .workspace_folders
                 .sort_by(|left, right| left.uri.as_str().cmp(right.uri.as_str()));
-            let mut roots: Vec<_> = state
-                .documents
-                .keys()
-                .filter(|uri| is_lsl_document(uri))
-                .cloned()
-                .collect();
+            let refresh = refresh_project_roots(state);
+            for removed in refresh.removed {
+                worker.close_root(&removed);
+            }
+            let mut roots = workspace_root_uris(state);
+            roots.extend(refresh.changed);
             roots.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+            roots.dedup();
             schedule_roots(connection, state, worker, roots)?;
         }
         "textDocument/didOpen" => {
@@ -1059,6 +1203,7 @@ fn handle_notification(
                 return Ok(());
             }
             state.next_revision = state.next_revision.saturating_add(1);
+            state.open_documents.insert(document.uri.clone());
             Arc::make_mut(&mut state.documents).insert(
                 document.uri.clone(),
                 DocumentState {
@@ -1067,7 +1212,11 @@ fn handle_notification(
                     revision: state.next_revision,
                 },
             );
-            schedule_affected_roots(connection, state, worker, &document.uri)?;
+            if is_workspace_manifest(&document.uri, &state.workspace_folders) {
+                schedule_workspace_root_refresh(connection, state, worker)?;
+            } else {
+                schedule_affected_roots(connection, state, worker, &document.uri)?;
+            }
         }
         "textDocument/didChange" => {
             let params: lsp_types::DidChangeTextDocumentParams =
@@ -1088,7 +1237,11 @@ fn handle_notification(
                 document.version = params.text_document.version;
                 document.revision = state.next_revision;
             }
-            schedule_affected_roots(connection, state, worker, &uri)?;
+            if is_workspace_manifest(&uri, &state.workspace_folders) {
+                schedule_workspace_root_refresh(connection, state, worker)?;
+            } else {
+                schedule_affected_roots(connection, state, worker, &uri)?;
+            }
         }
         "textDocument/didSave" => {
             let params: lsp_types::DidSaveTextDocumentParams =
@@ -1115,7 +1268,11 @@ fn handle_notification(
                 }
             }
             if state.documents.contains_key(&uri) {
-                schedule_affected_roots(connection, state, worker, &uri)?;
+                if is_workspace_manifest(&uri, &state.workspace_folders) {
+                    schedule_workspace_root_refresh(connection, state, worker)?;
+                } else {
+                    schedule_affected_roots(connection, state, worker, &uri)?;
+                }
             }
         }
         "workspace/didCreateFiles" => {
@@ -1150,28 +1307,58 @@ fn handle_notification(
         "textDocument/didClose" => {
             let params: lsp_types::DidCloseTextDocumentParams =
                 serde_json::from_value(notification.params)?;
-            let was_tracked =
-                remove_tracked_document(&mut state.documents, &params.text_document.uri);
+            let closed_uri = params.text_document.uri;
+            state.open_documents.remove(&closed_uri);
+            let was_tracked = state.documents.contains_key(&closed_uri);
+            let was_project_root = state.project_roots.contains(&closed_uri);
+            let was_manifest = is_workspace_manifest(&closed_uri, &state.workspace_folders);
+            let mut affected = affected_roots_for_document(state, &closed_uri);
+
+            if !was_project_root {
+                remove_tracked_document(&mut state.documents, &closed_uri);
+            }
+            state.symbols_by_root.remove(&closed_uri);
+            let refresh = if was_project_root || was_manifest {
+                refresh_project_roots(state)
+            } else {
+                ProjectRootRefresh::default()
+            };
+            for removed in &refresh.removed {
+                worker.close_root(removed);
+            }
+
             if was_tracked {
-                let closed_uri = params.text_document.uri;
-                let mut affected = affected_roots_for_document(state, &closed_uri);
-                affected.retain(|root| root != &closed_uri);
-                worker.close_root(&closed_uri);
-                state.symbols_by_root.remove(&closed_uri);
-                state.configuration_errors_by_root.remove(&closed_uri);
-                state.dependencies_by_root.remove(&closed_uri);
-                state
-                    .dependency_tracking_incomplete_by_root
-                    .remove(&closed_uri);
+                if !was_project_root {
+                    worker.close_root(&closed_uri);
+                    state.workspace_symbols_by_root.remove(&closed_uri);
+                    state.configuration_errors_by_root.remove(&closed_uri);
+                    state.dependencies_by_root.remove(&closed_uri);
+                    state
+                        .dependency_tracking_incomplete_by_root
+                        .remove(&closed_uri);
+                }
+                affected.extend(refresh.changed);
+                if was_manifest {
+                    affected.extend(workspace_root_uris(state));
+                }
+                affected.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+                affected.dedup();
                 schedule_roots(connection, state, worker, affected)?;
                 clear_root_diagnostics(connection, state, &closed_uri)?;
             } else {
-                clear_root_diagnostics(connection, state, &params.text_document.uri)?;
+                clear_root_diagnostics(connection, state, &closed_uri)?;
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+fn is_relevant_watched_file_change(state: &ServerState, uri: &Url) -> bool {
+    uri.scheme() == "file"
+        && (is_workspace_manifest(uri, &state.workspace_folders)
+            || state.project_roots.contains(uri)
+            || !affected_roots_for_document(state, uri).is_empty())
 }
 
 fn schedule_file_operation_roots(
@@ -1186,22 +1373,298 @@ fn schedule_file_operation_roots(
     // cleared `running` but the main thread has not accepted its result).
     state.workspace_revision = state.workspace_revision.wrapping_add(1);
 
+    // Re-read declared roots after filesystem operations. This updates disk
+    // snapshots for closed project scripts and removes deleted root entries.
+    let changed_uris: Vec<_> = changed_uris.into_iter().collect();
+    let manifest_changed = changed_uris
+        .iter()
+        .any(|uri| is_workspace_manifest(uri, &state.workspace_folders));
+    let refresh = refresh_project_roots(state);
+    for removed in &refresh.removed {
+        worker.close_root(removed);
+    }
+
     // Requeue pending and active roots immediately. The generation check below
     // remains necessary for the narrow completed-but-not-yet-accepted window.
     let mut roots = worker.roots_in_flight();
-    for uri in changed_uris {
+    for uri in &changed_uris {
         if uri.scheme() == "file" {
-            let affected = affected_roots_for_document(state, &uri);
-            roots.extend(affected);
+            roots.extend(affected_roots_for_document(state, uri));
         }
+    }
+    roots.extend(refresh.changed);
+    if manifest_changed {
+        roots.extend(workspace_root_uris(state));
     }
     let mut roots: Vec<_> = roots.into_iter().collect();
     roots.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    roots.dedup();
+    schedule_roots(connection, state, worker, roots)
+}
+
+fn schedule_workspace_root_refresh(
+    connection: &Connection,
+    state: &mut ServerState,
+    worker: &AnalysisWorker,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let refresh = refresh_project_roots(state);
+    for removed in &refresh.removed {
+        worker.close_root(removed);
+    }
+    let mut roots = workspace_root_uris(state);
+    roots.extend(refresh.changed);
+    roots.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    roots.dedup();
     schedule_roots(connection, state, worker, roots)
 }
 
 fn remove_tracked_document(documents: &mut Arc<HashMap<Url, DocumentState>>, uri: &Url) -> bool {
     Arc::make_mut(documents).remove(uri).is_some()
+}
+
+#[derive(Default)]
+struct ProjectRootRefresh {
+    changed: Vec<Url>,
+    removed: Vec<Url>,
+}
+
+fn remove_project_root_snapshot(
+    state: &mut ServerState,
+    refresh: &mut ProjectRootRefresh,
+    uri: &Url,
+) {
+    if state.open_documents.contains(uri) {
+        return;
+    }
+    Arc::make_mut(&mut state.documents).remove(uri);
+    state.symbols_by_root.remove(uri);
+    state.workspace_symbols_by_root.remove(uri);
+    state.dependencies_by_root.remove(uri);
+    state.dependency_tracking_incomplete_by_root.remove(uri);
+    state.configuration_errors_by_root.remove(uri);
+    state.published_by_root.remove(uri);
+    refresh.removed.push(uri.clone());
+}
+
+/// Refresh the bounded set of disk-backed root snapshots declared by project
+/// manifests. Live editor buffers always take precedence over disk contents.
+fn refresh_project_roots(state: &mut ServerState) -> ProjectRootRefresh {
+    let mut declared = HashSet::new();
+    let mut manifest_errors = Vec::new();
+
+    for folder in &state.workspace_folders {
+        let Ok(folder_path) = folder.uri.to_file_path() else {
+            continue;
+        };
+        let manifest_path = folder_path.join("neolint.project");
+        let open_manifest = open_document_text_for_path(&manifest_path, state.documents.as_ref());
+        if !manifest_path.is_file() && open_manifest.is_none() {
+            continue;
+        }
+        let manifest_size = open_manifest
+            .map(str::len)
+            .map(|size| size as u64)
+            .or_else(|| {
+                fs::metadata(&manifest_path)
+                    .ok()
+                    .map(|metadata| metadata.len())
+            });
+        if manifest_size.map_or(true, |size| size > MAX_PROJECT_MANIFEST_BYTES) {
+            manifest_errors.push(format!(
+                "project manifest '{}' exceeds the {} byte indexing limit or is unreadable",
+                manifest_path.display(),
+                MAX_PROJECT_MANIFEST_BYTES
+            ));
+            let folder_path = normalize_path(&folder_path);
+            declared.extend(
+                state
+                    .project_roots
+                    .iter()
+                    .filter(|uri| {
+                        uri.to_file_path()
+                            .ok()
+                            .is_some_and(|path| normalize_path(&path).starts_with(&folder_path))
+                    })
+                    .cloned(),
+            );
+            continue;
+        }
+        let manifest = match load_project_manifest(&manifest_path, state.documents.as_ref()) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                manifest_errors.push(error);
+                // Keep the last known roots for this folder while its manifest
+                // is temporarily invalid (for example during an editor save).
+                let folder_path = normalize_path(&folder_path);
+                declared.extend(
+                    state
+                        .project_roots
+                        .iter()
+                        .filter(|uri| {
+                            uri.to_file_path()
+                                .ok()
+                                .is_some_and(|path| normalize_path(&path).starts_with(&folder_path))
+                        })
+                        .cloned(),
+                );
+                continue;
+            }
+        };
+        for script in manifest.scripts().iter().take(MAX_PROJECT_ROOTS) {
+            if let Ok(uri) = Url::from_file_path(script.path()) {
+                declared.insert(uri);
+            }
+        }
+        if manifest.scripts().len() > MAX_PROJECT_ROOTS {
+            manifest_errors.push(format!(
+                "project '{}' declares {} scripts; only the first {} are indexed",
+                manifest.path().display(),
+                manifest.scripts().len(),
+                MAX_PROJECT_ROOTS
+            ));
+        }
+    }
+
+    let mut declared: Vec<_> = declared.into_iter().collect();
+    declared.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    if declared.len() > MAX_PROJECT_ROOTS {
+        manifest_errors.push(format!(
+            "workspace declares more than {} project roots; excess roots are not indexed",
+            MAX_PROJECT_ROOTS
+        ));
+        declared.truncate(MAX_PROJECT_ROOTS);
+    }
+    let declared: HashSet<_> = declared.into_iter().collect();
+
+    let mut refresh = ProjectRootRefresh::default();
+    let mut indexed_disk_bytes = 0u64;
+    for uri in &declared {
+        if state.open_documents.contains(uri) {
+            continue;
+        }
+        let Ok(path) = uri.to_file_path() else {
+            continue;
+        };
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                remove_project_root_snapshot(state, &mut refresh, uri);
+                continue;
+            }
+        };
+        if !metadata.is_file() || metadata.len() > MAX_PROJECT_ROOT_BYTES {
+            manifest_errors.push(format!(
+                "project root '{}' exceeds the {} byte indexing limit or is not a file",
+                path.display(),
+                MAX_PROJECT_ROOT_BYTES
+            ));
+            remove_project_root_snapshot(state, &mut refresh, uri);
+            continue;
+        }
+        let text = match read_bounded_utf8(&path, MAX_PROJECT_ROOT_BYTES, "project root") {
+            Ok(text) => text,
+            Err(error) => {
+                manifest_errors.push(error);
+                remove_project_root_snapshot(state, &mut refresh, uri);
+                continue;
+            }
+        };
+        let source_bytes = text.len() as u64;
+        if indexed_disk_bytes.saturating_add(source_bytes) > MAX_PROJECT_ROOT_TOTAL_BYTES {
+            manifest_errors.push(format!(
+                "workspace closed project roots exceed the {} byte aggregate indexing limit; '{}' is omitted",
+                MAX_PROJECT_ROOT_TOTAL_BYTES,
+                path.display()
+            ));
+            remove_project_root_snapshot(state, &mut refresh, uri);
+            continue;
+        }
+        indexed_disk_bytes = indexed_disk_bytes.saturating_add(source_bytes);
+        let unchanged = state
+            .documents
+            .get(uri)
+            .is_some_and(|document| document.text.as_ref() == text);
+        if unchanged {
+            continue;
+        }
+        state.next_revision = state.next_revision.saturating_add(1);
+        let version = state
+            .documents
+            .get(uri)
+            .map_or(0, |document| document.version);
+        Arc::make_mut(&mut state.documents).insert(
+            uri.clone(),
+            DocumentState {
+                text: Arc::from(text),
+                version,
+                revision: state.next_revision,
+            },
+        );
+        refresh.changed.push(uri.clone());
+    }
+
+    for removed in state
+        .project_roots
+        .difference(&declared)
+        .cloned()
+        .collect::<Vec<_>>()
+    {
+        if state.open_documents.contains(&removed) {
+            continue;
+        }
+        Arc::make_mut(&mut state.documents).remove(&removed);
+        state.symbols_by_root.remove(&removed);
+        state.workspace_symbols_by_root.remove(&removed);
+        state.dependencies_by_root.remove(&removed);
+        state
+            .dependency_tracking_incomplete_by_root
+            .remove(&removed);
+        state.configuration_errors_by_root.remove(&removed);
+        state.published_by_root.remove(&removed);
+        refresh.removed.push(removed);
+    }
+    state.project_roots = declared;
+    refresh
+        .changed
+        .sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    refresh
+        .removed
+        .sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    refresh.removed.dedup();
+    for error in manifest_errors {
+        eprintln!("{SERVER_NAME} workspace symbol index: {error}");
+    }
+    refresh
+}
+
+fn is_workspace_manifest(uri: &Url, folders: &[WorkspaceFolder]) -> bool {
+    let Ok(path) = uri.to_file_path() else {
+        return false;
+    };
+    if path
+        .file_name()
+        .map_or(true, |name| name != "neolint.project")
+    {
+        return false;
+    }
+    folders.iter().any(|folder| {
+        folder.uri.to_file_path().ok().is_some_and(|root| {
+            normalize_path(&root) == normalize_path(path.parent().unwrap_or(Path::new(".")))
+        })
+    })
+}
+
+fn workspace_root_uris(state: &ServerState) -> Vec<Url> {
+    let mut roots: Vec<_> = state
+        .documents
+        .keys()
+        .filter(|uri| is_lsl_document(uri))
+        .filter(|uri| state.open_documents.contains(*uri) || state.project_roots.contains(*uri))
+        .cloned()
+        .collect();
+    roots.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    roots.dedup();
+    roots
 }
 
 fn is_lsl_document(uri: &Url) -> bool {
@@ -1231,6 +1694,7 @@ fn schedule_roots(
     let mut tasks = Vec::with_capacity(roots.len());
     for root_uri in roots {
         state.symbols_by_root.remove(&root_uri);
+        state.workspace_symbols_by_root.remove(&root_uri);
         if !state.documents.contains_key(&root_uri) {
             continue;
         }
@@ -1257,6 +1721,7 @@ fn schedule_roots(
                 if let Some(task) = make_analysis_task(
                     root_uri,
                     Arc::clone(&state.documents),
+                    state.open_documents.clone(),
                     config,
                     configuration_dependencies,
                     state.workspace_revision,
@@ -1313,16 +1778,33 @@ fn handle_analysis_result(
 
     match result.diagnostics {
         Ok(diagnostics) => {
+            // A declared project root may close while its analysis is running.
+            // Its compact workspace-symbol result remains useful, but a
+            // completed task must never republish diagnostics for a closed URI.
+            let diagnostics = diagnostics
+                .into_iter()
+                .filter(|(uri, _)| state.open_documents.contains(uri))
+                .collect();
             if let Some(index) = result.symbols {
-                state.symbols_by_root.insert(
+                state.workspace_symbols_by_root.insert(
                     result.root_uri.clone(),
-                    CachedScriptSymbols {
+                    CachedWorkspaceSymbols {
                         version: result.root_version,
                         revision: result.root_revision,
-                        index,
-                        fixes: result.fixes,
+                        entries: index.workspace_symbols.clone(),
                     },
                 );
+                if state.open_documents.contains(&result.root_uri) {
+                    state.symbols_by_root.insert(
+                        result.root_uri.clone(),
+                        CachedScriptSymbols {
+                            version: result.root_version,
+                            revision: result.root_revision,
+                            index,
+                            fixes: result.fixes,
+                        },
+                    );
+                }
             }
             state
                 .dependencies_by_root
@@ -1391,11 +1873,13 @@ fn analyze_document(
     open_documents: &HashMap<Url, DocumentState>,
     cancellation: &AnalysisCancellationToken,
 ) -> Result<AnalyzedDocument, AnalyzeDocumentError> {
+    let open_document_uris = open_documents.keys().cloned().collect();
     analyze_document_with_reuse(
         root_uri,
         document,
         config,
         open_documents,
+        &open_document_uris,
         cancellation,
         None,
         false,
@@ -1408,6 +1892,7 @@ fn analyze_document_with_reuse(
     document: &DocumentState,
     config: &LintConfig,
     open_documents: &HashMap<Url, DocumentState>,
+    open_document_uris: &HashSet<Url>,
     cancellation: &AnalysisCancellationToken,
     reuse: Option<&mut ReuseSource>,
     retain_fragments: bool,
@@ -1496,7 +1981,9 @@ fn analyze_document_with_reuse(
     let dependencies_complete = unit.manager().include_dependencies_complete();
 
     let mut output = HashMap::<Url, Vec<LspDiagnostic>>::new();
-    output.entry(root_uri.clone()).or_default();
+    if open_document_uris.contains(root_uri) {
+        output.entry(root_uri.clone()).or_default();
+    }
     let mut fixes = Vec::new();
     let root_source = unit.root();
 
@@ -1516,6 +2003,9 @@ fn analyze_document_with_reuse(
         let Some(source_uri) = source_uri else {
             continue;
         };
+        if !open_document_uris.contains(&source_uri) {
+            continue;
+        }
         let Some(open_source) = open_documents.get(&source_uri) else {
             continue;
         };
@@ -1598,6 +2088,11 @@ fn analyze_document_with_reuse(
     if cancellation.is_cancelled() {
         return Err(AnalyzeDocumentError::Cancelled);
     }
+    let symbol_locations = SymbolLocationContext {
+        root_uri,
+        source_files: unit.manager().files(),
+        open_paths: &open_paths,
+    };
     let symbols = Arc::new(
         match &ast_product {
             Some(product) => build_symbol_index_for_ast(
@@ -1605,6 +2100,7 @@ fn analyze_document_with_reuse(
                 config,
                 prepared,
                 root_source,
+                &symbol_locations,
                 cancellation,
             ),
             None => {
@@ -1627,6 +2123,7 @@ fn analyze_document_with_reuse(
                     cancellation,
                     prepared,
                     root_source,
+                    &symbol_locations,
                 )
             }
         }
@@ -1652,6 +2149,7 @@ fn build_script_symbol_index(
     cancellation: &AnalysisCancellationToken,
     prepared: Option<&crate::preprocessor::PreparedSource>,
     root_source: Option<crate::source::SourceId>,
+    locations: &SymbolLocationContext<'_>,
 ) -> Option<ScriptSymbolIndex> {
     // The primary analysis and editor index must share one effective source:
     // inactive conditional branches are absent and macro expansions are
@@ -1660,7 +2158,7 @@ fn build_script_symbol_index(
     let (tokens, _) = crate::lexer::lex_cancellable(source, cancellation)?;
     let (ast, _) =
         crate::ast::parse_ast_with_options_cancellable(&tokens, parser_options, cancellation)?;
-    build_symbol_index_for_ast(&ast, config, prepared, root_source, cancellation)
+    build_symbol_index_for_ast(&ast, config, prepared, root_source, locations, cancellation)
 }
 
 /// Build the editor index from an AST the caller already parsed.
@@ -1669,6 +2167,7 @@ fn build_symbol_index_for_ast(
     config: &LintConfig,
     prepared: Option<&crate::preprocessor::PreparedSource>,
     root_source: Option<crate::source::SourceId>,
+    locations: &SymbolLocationContext<'_>,
     cancellation: &AnalysisCancellationToken,
 ) -> Option<ScriptSymbolIndex> {
     let scopes = ScopeTree::build_with_catalog(
@@ -1676,6 +2175,14 @@ fn build_symbol_index_for_ast(
         builtins::catalog_for_target(config.target()),
         config.target(),
     );
+    let workspace_symbols = build_workspace_symbol_entries(
+        ast,
+        &scopes,
+        prepared,
+        root_source,
+        locations,
+        cancellation,
+    )?;
     let facts = crate::ast_semantic::expressions::collect_facts(ast, &scopes);
     let mut function_signatures = HashMap::new();
     let mut function_snippets = HashMap::new();
@@ -1873,6 +2380,163 @@ fn build_symbol_index_for_ast(
         function_signatures,
         function_snippets,
         function_plain_calls,
+        workspace_symbols,
+    })
+}
+
+fn build_workspace_symbol_entries(
+    ast: &crate::ast::Ast,
+    scopes: &ScopeTree,
+    prepared: Option<&crate::preprocessor::PreparedSource>,
+    root_source: Option<crate::source::SourceId>,
+    locations: &SymbolLocationContext<'_>,
+    cancellation: &AnalysisCancellationToken,
+) -> Option<Vec<WorkspaceSymbolEntry>> {
+    let root_scope = scopes.scope(scopes.root())?;
+    let root_container_name = locations
+        .root_uri
+        .to_file_path()
+        .ok()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| locations.root_uri.to_string());
+    let mut entries = Vec::new();
+    for symbol in &root_scope.symbols {
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        if entries.len() >= MAX_SYMBOLS_PER_ROOT {
+            break;
+        }
+        let kind = match symbol.kind {
+            SymbolKind::Function => LspSymbolKind::FUNCTION,
+            SymbolKind::GlobalVariable => LspSymbolKind::VARIABLE,
+            SymbolKind::Parameter | SymbolKind::Local => continue,
+        };
+        let Some(location) =
+            workspace_symbol_location(symbol.span, prepared, root_source, locations)
+        else {
+            continue;
+        };
+        entries.push(WorkspaceSymbolEntry {
+            root_uri: locations.root_uri.clone(),
+            name: symbol.name.clone(),
+            kind,
+            location,
+            container_name: root_container_name.clone(),
+        });
+    }
+
+    // LSL states and event handlers are AST declarations but not lexical
+    // ScopeTree bindings. Include them in navigation without changing semantic
+    // lookup or merging any state/event declarations across roots.
+    for item in &ast.items {
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        let TopLevel::State(state) = item else {
+            continue;
+        };
+        if !state.name_missing && !state.name.is_empty() {
+            if entries.len() >= MAX_SYMBOLS_PER_ROOT {
+                break;
+            }
+            if let Some(location) =
+                workspace_symbol_location(state.name_span, prepared, root_source, locations)
+            {
+                entries.push(WorkspaceSymbolEntry {
+                    root_uri: locations.root_uri.clone(),
+                    name: state.name.clone(),
+                    kind: LspSymbolKind::NAMESPACE,
+                    location,
+                    container_name: root_container_name.clone(),
+                });
+            }
+        }
+        for event in &state.events {
+            if cancellation.is_cancelled() {
+                return None;
+            }
+            if entries.len() >= MAX_SYMBOLS_PER_ROOT {
+                break;
+            }
+            if event.name.is_empty() {
+                continue;
+            }
+            let Some(location) =
+                workspace_symbol_location(event.name_span, prepared, root_source, locations)
+            else {
+                continue;
+            };
+            entries.push(WorkspaceSymbolEntry {
+                root_uri: locations.root_uri.clone(),
+                name: event.name.clone(),
+                kind: LspSymbolKind::EVENT,
+                location,
+                container_name: format!("{}::{}", root_container_name, state.name),
+            });
+        }
+        if entries.len() >= MAX_SYMBOLS_PER_ROOT {
+            break;
+        }
+    }
+    entries.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.location.uri.as_str().cmp(right.location.uri.as_str()))
+            .then_with(|| {
+                (
+                    left.location.range.start.line,
+                    left.location.range.start.character,
+                )
+                    .cmp(&(
+                        right.location.range.start.line,
+                        right.location.range.start.character,
+                    ))
+            })
+    });
+    Some(entries)
+}
+
+fn workspace_symbol_location(
+    span: Span,
+    prepared: Option<&crate::preprocessor::PreparedSource>,
+    root_source: Option<crate::source::SourceId>,
+    locations: &SymbolLocationContext<'_>,
+) -> Option<Location> {
+    if let (Some(prepared), Some(root_source)) = (prepared, root_source) {
+        let prepared_span = prepared.prepared_span(span).ok()?;
+        let resolved = prepared.map().resolve_span(prepared_span).ok()?;
+        let source_span = resolved.primary();
+        let source_file = locations
+            .source_files
+            .iter()
+            .find(|file| file.id() == source_span.source())?;
+        let uri = if source_span.source() == root_source {
+            locations.root_uri.clone()
+        } else {
+            let path = source_file.canonical_path()?;
+            locations
+                .open_paths
+                .get(&normalize_path(path))
+                .cloned()
+                .or_else(|| Url::from_file_path(path).ok())?
+        };
+        return Some(Location {
+            uri,
+            range: source_span_to_range(source_file.text(), source_span).ok()?,
+        });
+    }
+
+    let root_source = root_source?;
+    let source_file = locations
+        .source_files
+        .iter()
+        .find(|file| file.id() == root_source)?;
+    Some(Location {
+        uri: locations.root_uri.clone(),
+        range: span_to_range(source_file.text(), span).ok()?,
     })
 }
 
@@ -1979,6 +2643,28 @@ fn handle_request(
     workspace_edit_document_changes: bool,
 ) -> Response {
     let lsp_server::Request { id, method, params } = request;
+    if method == "workspace/symbol" {
+        let params = match serde_json::from_value::<WorkspaceSymbolParams>(params) {
+            Ok(params) => params,
+            Err(error) => {
+                return Response {
+                    id,
+                    result: None,
+                    error: Some(ResponseError {
+                        code: lsp_server::ErrorCode::InvalidParams as i32,
+                        message: format!("invalid workspace symbol parameters: {error}"),
+                        data: None,
+                    }),
+                };
+            }
+        };
+        let symbols = workspace_symbols_at(state, &params.query);
+        return Response {
+            id,
+            result: Some(serde_json::to_value(symbols).unwrap_or(Value::Null)),
+            error: None,
+        };
+    }
     if method == "textDocument/codeAction" {
         let params = match serde_json::from_value::<CodeActionParams>(params) {
             Ok(params) => params,
@@ -2174,6 +2860,111 @@ fn diagnostic_matches(published: &LspDiagnostic, requested: &LspDiagnostic) -> b
         && published.range == requested.range
         && published.message == requested.message
         && published.source == requested.source
+}
+
+#[allow(deprecated)] // lsp-types 0.95 retains this field for LSP 3.15 compatibility.
+fn workspace_symbols_at(state: &ServerState, query: &str) -> Vec<SymbolInformation> {
+    let mut roots: Vec<_> = state.workspace_symbols_by_root.keys().collect();
+    roots.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+
+    let query = query.trim().to_lowercase();
+    let mut matches = Vec::new();
+    let mut scanned = 0usize;
+    for root_uri in roots {
+        let Some(document) = state.documents.get(root_uri) else {
+            continue;
+        };
+        let Some(cached) = state.workspace_symbols_by_root.get(root_uri) else {
+            continue;
+        };
+        if cached.version != document.version || cached.revision != document.revision {
+            continue;
+        }
+        for entry in &cached.entries {
+            if scanned >= MAX_WORKSPACE_SYMBOL_SCAN {
+                break;
+            }
+            scanned += 1;
+            let Some(score) = workspace_symbol_match_score(&entry.name, &query) else {
+                continue;
+            };
+            matches.push((score, entry));
+        }
+        if scanned >= MAX_WORKSPACE_SYMBOL_SCAN {
+            break;
+        }
+    }
+
+    matches.sort_by(|(left_score, left), (right_score, right)| {
+        left_score
+            .cmp(right_score)
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.root_uri.as_str().cmp(right.root_uri.as_str()))
+            .then_with(|| left.location.uri.as_str().cmp(right.location.uri.as_str()))
+            .then_with(|| {
+                (
+                    left.location.range.start.line,
+                    left.location.range.start.character,
+                    left.location.range.end.line,
+                    left.location.range.end.character,
+                )
+                    .cmp(&(
+                        right.location.range.start.line,
+                        right.location.range.start.character,
+                        right.location.range.end.line,
+                        right.location.range.end.character,
+                    ))
+            })
+    });
+
+    matches
+        .into_iter()
+        .take(MAX_WORKSPACE_SYMBOL_RESULTS)
+        .map(|(_, entry)| SymbolInformation {
+            name: entry.name.clone(),
+            kind: entry.kind,
+            tags: None,
+            deprecated: None,
+            location: entry.location.clone(),
+            container_name: Some(entry.container_name.clone()),
+        })
+        .collect()
+}
+
+/// Case-insensitive fuzzy matching with deterministic preference for exact,
+/// prefix and contiguous matches. The returned gap count breaks fuzzy ties.
+fn workspace_symbol_match_score(name: &str, query: &str) -> Option<(u8, usize)> {
+    if query.is_empty() {
+        return Some((4, 0));
+    }
+    let name = name.to_lowercase();
+    if name == query {
+        return Some((0, 0));
+    }
+    if name.starts_with(query) {
+        return Some((1, name.len().saturating_sub(query.len())));
+    }
+    if let Some(position) = name.find(query) {
+        return Some((2, position));
+    }
+
+    let mut chars = name.chars();
+    let mut gaps = 0usize;
+    for needle in query.chars() {
+        let mut found = false;
+        for candidate in chars.by_ref() {
+            if candidate == needle {
+                found = true;
+                break;
+            }
+            gaps = gaps.saturating_add(1);
+        }
+        if !found {
+            return None;
+        }
+    }
+    Some((3, gaps))
 }
 
 fn current_cached_symbols<'a>(
@@ -3017,6 +3808,8 @@ mod tests {
         let mut state = ServerState {
             workspace_folders: Vec::new(),
             known_workspace_folders: HashSet::new(),
+            open_documents: HashSet::new(),
+            project_roots: HashSet::new(),
             config_path: None,
             configuration_errors_by_root: HashMap::new(),
             documents: HashMap::from([(
@@ -3030,6 +3823,7 @@ mod tests {
             .into(),
             published_by_root: HashMap::new(),
             symbols_by_root: HashMap::new(),
+            workspace_symbols_by_root: HashMap::new(),
             dependencies_by_root: HashMap::new(),
             dependency_tracking_incomplete_by_root: HashSet::new(),
             next_revision: 1,
@@ -3096,6 +3890,7 @@ mod tests {
             root_version: version,
             root_revision: revision,
             workspace_revision: 0,
+            open_documents: HashSet::from([uri.clone()]),
             documents: HashMap::from([(
                 uri.clone(),
                 DocumentState {
@@ -3133,6 +3928,8 @@ mod tests {
         let mut state = ServerState {
             workspace_folders: Vec::new(),
             known_workspace_folders: HashSet::new(),
+            open_documents: HashSet::new(),
+            project_roots: HashSet::new(),
             config_path: None,
             configuration_errors_by_root: HashMap::new(),
             documents: HashMap::from([
@@ -3164,6 +3961,7 @@ mod tests {
             .into(),
             published_by_root: HashMap::new(),
             symbols_by_root: HashMap::new(),
+            workspace_symbols_by_root: HashMap::new(),
             dependencies_by_root: HashMap::new(),
             dependency_tracking_incomplete_by_root: HashSet::new(),
             next_revision: 12,
@@ -3270,6 +4068,8 @@ mod tests {
         let mut state = ServerState {
             workspace_folders: Vec::new(),
             known_workspace_folders: HashSet::new(),
+            open_documents: HashSet::new(),
+            project_roots: HashSet::new(),
             config_path: None,
             configuration_errors_by_root: HashMap::new(),
             documents: HashMap::from([(
@@ -3283,6 +4083,7 @@ mod tests {
             .into(),
             published_by_root: HashMap::new(),
             symbols_by_root: HashMap::new(),
+            workspace_symbols_by_root: HashMap::new(),
             dependencies_by_root: HashMap::new(),
             dependency_tracking_incomplete_by_root: HashSet::new(),
             next_revision: 1,
@@ -3320,6 +4121,7 @@ mod tests {
             root_version: 1,
             root_revision: 1,
             workspace_revision: 3,
+            open_documents: HashSet::from([uri.clone()]),
             documents: HashMap::from([(
                 uri.clone(),
                 DocumentState {
@@ -3357,6 +4159,8 @@ mod tests {
         let mut state = ServerState {
             workspace_folders: Vec::new(),
             known_workspace_folders: HashSet::new(),
+            open_documents: HashSet::new(),
+            project_roots: HashSet::new(),
             config_path: None,
             configuration_errors_by_root: HashMap::new(),
             documents: HashMap::from([
@@ -3388,6 +4192,7 @@ mod tests {
             .into(),
             published_by_root: HashMap::new(),
             symbols_by_root: HashMap::new(),
+            workspace_symbols_by_root: HashMap::new(),
             dependencies_by_root: HashMap::from([(
                 root_uri.clone(),
                 HashSet::from([normalize_path(&root_uri.to_file_path().unwrap())]),
@@ -3521,11 +4326,14 @@ mod tests {
         let state = ServerState {
             workspace_folders: Vec::new(),
             known_workspace_folders: HashSet::new(),
+            open_documents: HashSet::new(),
+            project_roots: HashSet::new(),
             config_path: None,
             configuration_errors_by_root: HashMap::new(),
             documents: Arc::new(documents),
             published_by_root: HashMap::new(),
             symbols_by_root: HashMap::new(),
+            workspace_symbols_by_root: HashMap::new(),
             dependencies_by_root: HashMap::from([
                 (
                     root_a.clone(),
@@ -3571,6 +4379,8 @@ mod tests {
         let state = ServerState {
             workspace_folders: Vec::new(),
             known_workspace_folders: HashSet::new(),
+            open_documents: HashSet::new(),
+            project_roots: HashSet::new(),
             config_path: None,
             configuration_errors_by_root: HashMap::new(),
             documents: Arc::new(HashMap::from([(
@@ -3583,6 +4393,7 @@ mod tests {
             )])),
             published_by_root: HashMap::new(),
             symbols_by_root: HashMap::new(),
+            workspace_symbols_by_root: HashMap::new(),
             dependencies_by_root: HashMap::from([(
                 root_uri.clone(),
                 HashSet::from([
@@ -3609,6 +4420,8 @@ mod tests {
         let state = ServerState {
             workspace_folders: Vec::new(),
             known_workspace_folders: HashSet::new(),
+            open_documents: HashSet::new(),
+            project_roots: HashSet::new(),
             config_path: None,
             configuration_errors_by_root: HashMap::new(),
             documents: Arc::new(HashMap::from([(
@@ -3621,6 +4434,7 @@ mod tests {
             )])),
             published_by_root: HashMap::new(),
             symbols_by_root: HashMap::new(),
+            workspace_symbols_by_root: HashMap::new(),
             dependencies_by_root: HashMap::from([(
                 root_uri.clone(),
                 HashSet::from([
@@ -3673,6 +4487,7 @@ mod tests {
             make_analysis_task(
                 uri.clone(),
                 Arc::clone(&documents),
+                HashSet::from([uri.clone()]),
                 LintConfig::default(),
                 HashSet::new(),
                 0,
@@ -4073,6 +4888,31 @@ mod tests {
         root
     }
 
+    #[test]
+    fn bounded_project_source_reader_accepts_exact_limit_and_rejects_one_more_byte() {
+        let root = temp_root("bounded-project-read");
+        let path = root.join("source.lsl");
+        fs::write(&path, "1234").unwrap();
+        assert_eq!(read_bounded_utf8(&path, 4, "project root").unwrap(), "1234");
+        fs::write(&path, "12345").unwrap();
+        let error = read_bounded_utf8(&path, 4, "project root").unwrap_err();
+        assert!(
+            error.contains("exceeds the 4 byte indexing limit"),
+            "{error}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bounded_project_source_reader_rejects_invalid_utf8() {
+        let root = temp_root("bounded-project-utf8");
+        let path = root.join("source.lsl");
+        fs::write(&path, [0xff, 0xfe]).unwrap();
+        let error = read_bounded_utf8(&path, 4, "project root").unwrap_err();
+        assert!(error.contains("not valid UTF-8"), "{error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn document_at(_uri: &Url, text: &str, version: i32, revision: u64) -> DocumentState {
         DocumentState {
             text: Arc::from(text),
@@ -4095,6 +4935,7 @@ mod tests {
             document,
             config,
             documents,
+            &documents.keys().cloned().collect(),
             &AnalysisCancellationToken::new(),
             reuse.as_mut().and_then(Arc::get_mut),
             true,
@@ -4122,6 +4963,7 @@ mod tests {
             documents.get(uri).expect("root document"),
             config,
             documents,
+            &documents.keys().cloned().collect(),
             &AnalysisCancellationToken::new(),
             None,
             false,
@@ -4175,6 +5017,8 @@ mod tests {
         ServerState {
             workspace_folders: Vec::new(),
             known_workspace_folders: HashSet::new(),
+            open_documents: HashSet::new(),
+            project_roots: HashSet::new(),
             config_path: None,
             configuration_errors_by_root: HashMap::new(),
             documents: Arc::new(HashMap::from([(uri.clone(), document.clone())])),
@@ -4188,6 +5032,7 @@ mod tests {
                     fixes: analysis.fixes.clone(),
                 },
             )]),
+            workspace_symbols_by_root: HashMap::new(),
             dependencies_by_root: HashMap::new(),
             dependency_tracking_incomplete_by_root: HashSet::new(),
             next_revision: 1,
@@ -4446,6 +5291,7 @@ mod tests {
             &document,
             &LintConfig::default(),
             &documents,
+            &documents.keys().cloned().collect(),
             &cancellation,
             None,
             true,

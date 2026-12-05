@@ -22,6 +22,8 @@ second lexer, parser, semantic engine, or set of lint rules.
   including `workspace/didChangeWorkspaceFolders` updates.
 - `textDocument/hover`, `textDocument/definition`, and
   `textDocument/completion` for the current root analysis and target API.
+- `workspace/symbol` for global variables, user functions, states and event
+  handlers across open roots and scripts declared in `neolint.project`.
 
 Analysis runs on a single background worker so parsing a large script does
 not block the JSON-RPC event loop from receiving edits, close notifications or
@@ -77,7 +79,8 @@ result is accepted only while the root version and every dependency-path open-UR
 revision signature match the task snapshot. Unrelated open documents are ignored.
 Every published diagnostic set carries the current version of its own document.
 
-Every open root `.lsl` document receives its own effective `LintConfig`.
+Every open root `.lsl` document and every closed root declared in
+`neolint.project` receives its own effective `LintConfig`.
 The server selects the most-specific workspace folder containing that root.
 If the folder contains `neolint.project`, its project `config` layer applies
 to every root in that folder; a matching `script_config` overlay applies only
@@ -159,9 +162,54 @@ or string literals are not treated as symbols. Cursor coordinates use LSP
 UTF-16 positions and are converted to source UTF-8 offsets without splitting
 Unicode scalar values or CRLF pairs.
 
-The current navigation scope is intentionally limited to the open script.
-Cross-file include navigation and workspace-wide symbol indexing are not yet
-implemented.
+## Workspace symbols
+
+The server advertises `workspace/symbol` and indexes global variables,
+user-defined functions, states and event handlers from each eligible open
+`.lsl` root and each closed `.lsl` root declared in an active workspace
+folder's `neolint.project`. Each
+root is still prepared, parsed, and analyzed independently with its own
+`LintConfig`; the workspace index is a navigation-only projection of those
+per-root results. It never merges ASTs or lexical scopes and never makes a
+symbol from one script visible to another during semantic analysis.
+
+Each entry retains its owning root, declaration URI and source range. A
+symbol originating in an included file points to that include's URI, while
+its `containerName` identifies the root whose effective preprocessing/config
+context produced the entry; events additionally include their owning state in
+that context. Consequently, the same declaration included by
+two independent roots can appear twice with the same source location but
+different owning-root context. Duplicate names are not collapsed.
+
+Queries are case-insensitive and rank exact, prefix, substring, then ordered
+subsequence matches. Results use deterministic name, root URI, declaration URI
+and source-range ordering. The response is capped at 2,000 entries and the
+server examines at most 100,000 cached declarations per request. Per-root
+indexing is capped at 4,096 top-level symbols. Closed project roots are bounded
+to 128 scripts, 2 MiB per file and 32 MiB aggregate disk-backed source text;
+project manifests are capped at 256 KiB. Oversized or unreadable roots are
+omitted. These limits prevent a large workspace from creating an unbounded
+navigation index or response.
+
+The compact workspace-navigation cache is published only for the exact root
+version and server-local revision accepted by the analysis worker. Scheduling
+a newer root snapshot immediately invalidates its old workspace entries; a
+result from an obsolete document/dependency/workspace generation is discarded.
+Unsaved editor buffers override disk snapshots. Closing a non-project root
+removes it; closing a declared project root drops its full editor/semantic cache
+but retains a compact navigation entry rebuilt from the on-disk contents.
+Workspace-folder and project-manifest changes, plus file create/rename/delete
+notifications, add, refresh or remove the corresponding roots. When the client
+supports dynamic watched-file registration, the server also registers a
+workspace watcher and filters its events to declared roots, open roots,
+project manifests and the dependency/configuration paths already discovered by
+analysis. This refreshes closed project snapshots and included/config files
+changed on disk. Index building runs on the cancellable analysis worker, and
+cancellation discards partial results.
+
+Hover, definition and completion remain scoped to the current root's own
+analysis. Workspace symbols add navigation across roots only; they do not
+change completion candidates or semantic name resolution.
 
 
 ## Completion
@@ -192,8 +240,8 @@ catalogue metadata, not a claim that the active region permits a particular
 function.
 Completion does not offer identifier suggestions inside comments, string
 literals or after vector/rotation component selectors such as `position.x`.
-Completion is scoped to the current root analysis and does not index
-unrelated open scripts elsewhere in the workspace.
+Completion remains scoped to the current root analysis; workspace-symbol
+search is a separate navigation facility and does not broaden completion.
 
 
 ## Quick fixes
