@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "record_kind": "live-runtime-validation",
+  "target_id": "<stable target row ID from matrix.json>",
   "target_profile": "<one selector from matrix.json>",
   "target_version": "<NeoLint OpenSim API selector; null for Second Life>",
   "catalogue_snapshot": "<catalogue_snapshot from matrix.json>",

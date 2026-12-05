@@ -18,9 +18,13 @@ checksums are published on the [GitHub Releases page](https://github.com/mindwor
 - LSP `textDocument/codeAction` now serves all rule-provided safe fixes as
   versioned `documentChanges` edits; clients without versioned document changes
   receive no action rather than an unsafe unversioned edit.
-- Added a versioned target/compiler compatibility fixture matrix, a reproducible
-  NeoLint static-baseline runner, and a live-run record template that keeps
-  static catalogue coverage distinct from actual simulator/compiler evidence.
+- Added an eight-row target/API matrix, eight focused LSL compatibility
+  fixtures with explicit target applicability, a filtered 39-combination
+  NeoLint static-baseline runner, and a live-run record template.
+- Documented the exact Second Life Viewer and OpenSimulator in-world workflow,
+  including compiler-target selection, safe OSSL setup, per-fixture actions,
+  expected catalogue differences, runtime evidence capture and issue close-out
+  criteria. Static baselines remain distinct from live compiler evidence.
 
 ## [1.3.0] - 2026-11-29
 

@@ -1,4 +1,3 @@
-// Baseline LSL API and event surface shared by the Second Life profiles.
 integer listen_handle;
 
 default
@@ -7,11 +6,11 @@ default
     {
         key owner = llGetOwner();
         listen_handle = llListen(0, "", owner, "");
-        llOwnerSay((string)owner);
+        llOwnerSay("NEOLINT-OK: standard LSL; owner=" + (string)owner);
     }
 
     listen(integer channel, string name, key id, string message)
     {
-        llOwnerSay(message);
+        llOwnerSay("NEOLINT-LISTEN: " + message);
     }
 }

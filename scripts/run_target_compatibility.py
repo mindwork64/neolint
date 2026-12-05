@@ -88,6 +88,26 @@ def select_entries(
     return [item for item in entries if item[key] in selected]
 
 
+def validate_matrix(matrix: dict[str, Any]) -> None:
+    target_ids = [item["id"] for item in matrix["targets"]]
+    if len(target_ids) != len(set(target_ids)):
+        raise ValueError("matrix contains duplicate target ids")
+    known_targets = set(target_ids)
+
+    case_ids = [item["id"] for item in matrix["cases"]]
+    if len(case_ids) != len(set(case_ids)):
+        raise ValueError("matrix contains duplicate case ids")
+    for case in matrix["cases"]:
+        selected = case.get("target_ids")
+        if not isinstance(selected, list) or not selected:
+            raise ValueError(f"case {case['id']} has no target_ids")
+        unknown = sorted(set(selected) - known_targets)
+        if unknown:
+            raise ValueError(
+                f"case {case['id']} references unknown target id(s): {', '.join(unknown)}"
+            )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -117,6 +137,7 @@ def main() -> int:
     try:
         binary = resolve_binary(args.binary)
         matrix = load_matrix()
+        validate_matrix(matrix)
         targets = select_entries(matrix["targets"], args.profile, "profile")
         cases = select_entries(matrix["cases"], args.case, "id")
         version = run_text([str(binary), "--version"])
@@ -128,8 +149,17 @@ def main() -> int:
     results: list[dict[str, Any]] = []
     failures: list[str] = []
 
-    for target in targets:
-        for case in cases:
+    target_by_id = {target["id"]: target for target in targets}
+    executed_target_ids: set[str] = set()
+
+    for case in cases:
+        for target_id in case["target_ids"]:
+            target = target_by_id.get(target_id)
+            if target is None:
+                # A --profile filter intentionally omits this target row.
+                continue
+            executed_target_ids.add(target_id)
+
             fixture = ROOT / case["path"]
             if not fixture.is_file():
                 failures.append(f"missing fixture: {case['path']}")
@@ -157,9 +187,8 @@ def main() -> int:
                 )
                 if completed.returncode not in (0, 1):
                     failures.append(
-                        f"{target['profile']} {target['target_version'] or ''} / "
-                        f"{case['id']}: NeoLint exited {completed.returncode}: "
-                        f"{completed.stderr.strip()}"
+                        f"{target_id} / {case['id']}: NeoLint exited "
+                        f"{completed.returncode}: {completed.stderr.strip()}"
                     )
                     continue
 
@@ -172,14 +201,12 @@ def main() -> int:
                 json.JSONDecodeError,
                 ValueError,
             ) as error:
-                failures.append(
-                    f"{target['profile']} {target['target_version'] or ''} / "
-                    f"{case['id']}: {error}"
-                )
+                failures.append(f"{target_id} / {case['id']}: {error}")
                 continue
 
             results.append(
                 {
+                    "target_id": target_id,
                     "profile": target["profile"],
                     "target_version": target["target_version"],
                     "catalogue_snapshot": target["catalogue_snapshot"],
@@ -207,7 +234,9 @@ def main() -> int:
         "neolint_version": version,
         "neolint_commit": commit,
         "matrix_sha256": sha256_file(MATRIX_PATH),
-        "targets_included": len(targets),
+        "target_rows_available": len(targets),
+        "target_rows_executed": len(executed_target_ids),
+        "target_ids_executed": sorted(executed_target_ids),
         "cases_included": len(cases),
         "result_count": len(results),
         "results": results,
@@ -230,7 +259,7 @@ def main() -> int:
         display_path = output
     print(
         f"Wrote {len(results)} static baseline results "
-        f"({len(targets)} target rows × {len(cases)} cases) to {display_path}"
+        f"({len(executed_target_ids)} target rows; {len(cases)} cases) to {display_path}"
     )
     print("No live compiler/runtime checks were performed.")
     return 0
