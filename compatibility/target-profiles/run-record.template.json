@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "record_kind": "live-runtime-validation",
+  "target_id": "<stable target row ID from matrix.json>",
+  "target_profile": "<one selector from matrix.json>",
+  "target_version": "<NeoLint OpenSim API selector; null for Second Life>",
+  "catalogue_snapshot": "<catalogue_snapshot from matrix.json>",
+  "catalogue_source_revision": "<40-character upstream source commit from matrix.json>",
+  "tested_at_utc": "<ISO-8601 UTC timestamp>",
+  "runtime": {
+    "name": "<Second Life or OpenSimulator>",
+    "version": "<exact simulator/runtime build>"
+  },
+  "compiler": {
+    "name": "<Mono, LSO, Luau, XEngine or YEngine>",
+    "version": "<exact compiler build/version>"
+  },
+  "viewer": {
+    "name": "<viewer name>",
+    "version": "<exact viewer version>"
+  },
+  "environment": {
+    "operating_system": "<OS and version>",
+    "grid_or_simulator": "<grid type or simulator build identifier>",
+    "script_engine_configuration": "<exact engine/configuration>",
+    "ossl_permissions": "<relevant region permissions or not_applicable>"
+  },
+  "neolint": {
+    "version": "1.3.0",
+    "commit": "<40-character Git commit>",
+    "configuration": "<exact CLI flags/configuration>"
+  },
+  "corpus": {
+    "manifest_sha256": "<SHA-256 of compatibility/target-profiles/matrix.json>",
+    "fixtures": [
+      {
+        "id": "<case id from matrix.json>",
+        "sha256": "<SHA-256 of the fixture>",
+        "compile": "pass",
+        "runtime": "not_applicable",
+        "notes": "<compiler output or reason runtime execution is not applicable>"
+      }
+    ]
+  },
+  "overall_status": "partial",
+  "limitations": "<missing cases, unavailable facilities, or region-specific restrictions>"
+}

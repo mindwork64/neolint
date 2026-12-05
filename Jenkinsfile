@@ -100,6 +100,9 @@ pipeline {
             steps {
                 sh "python3 -m unittest discover --start-directory scripts --pattern 'test_*.py'"
                 sh 'python3 scripts/test_documentation.py'
+                sh 'cargo build --locked --bin neolint'
+                sh 'python3 scripts/run_target_compatibility.py --binary target/debug/neolint --output target/target-compatibility/neolint-baseline.json'
+                archiveArtifacts artifacts: 'target/target-compatibility/neolint-baseline.json', fingerprint: true
             }
         }
 
