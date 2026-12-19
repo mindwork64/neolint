@@ -54,15 +54,18 @@ For OpenSim, XEngine is a historical target and may not be provisionable. Do not
 
 ## 3. P0-B — Target-specific state-change behavior (issue #158)
 
-- [ ] Compile and run the direct global-function state-change probe on Second Life Mono.
-- [ ] Repeat the direct global-function probe on Second Life LSO.
-- [ ] Test the historical direct `if (condition) state target;` no-else form **inside a global user-defined function** on Mono and LSO.
-- [ ] Repeat both constructs on supported OpenSim engines only if a matching isolated runtime exists.
-- [ ] Capture compile output and runtime output independently; a compiler rejection is not a runtime result.
-- [ ] Record exact target/compiler/runtime versions and the selected compiler label for every result.
-- [ ] Leave `SEM034`/`SEM035` target gates unchanged until the evidence is recorded and reviewed.
+**Completed for publicly testable Second Life targets — 2026-12-19.**
 
-**LSL-on-Luau is not part of #158's acceptance criteria** because it is not broadly available for public testing. Do not treat it as PASS/FAIL or block this checklist on Luau access. Its state-change probes are tracked separately as [#191 — blocked LSL-on-Luau state-change validation](https://github.com/mindwork64/neolint/issues/191).
+- [x] Compile the direct global-function state-change probe on Second Life Mono and LSO; both reject it with `Global functions can't change state`.
+- [x] Test the historical direct `if (condition) state target;` no-else form **inside a global user-defined function** on Mono and LSO; both accept and execute the transition.
+- [x] Capture the compile rejection and runtime marker sequence independently.
+- [x] Record Viewer, OS, grid, simulator build and compiler labels.
+
+**Reported environment:** Firestorm Viewer 7.2.5, Windows 10, Second Life Agni, Second Life Server `2026-11-24.45447161591`, compiler targets Mono and LSO. The conditional probe emitted `NEOLINT-IF-STATE-FAILED` followed by `NEOLINT-IF-STATE-OK`; the first marker means execution continued after the function call, and the second confirms entry into the target state.
+
+OpenSim state-change behavior was not tested and remains explicitly unverified; no OpenSim diagnostics are enabled by this evidence.
+
+**LSL-on-Luau is not part of #158's acceptance criteria** because it is not broadly available for public testing. Its state-change probes are tracked separately as [#191 — blocked LSL-on-Luau state-change validation](https://github.com/mindwork64/neolint/issues/191).
 
 Issue: [#158 — Verify and refine target-specific state-change diagnostics](https://github.com/mindwork64/neolint/issues/158).
 
