@@ -22,7 +22,7 @@ pub(crate) fn check(
     environment_reliable: bool,
     target: TargetProfile,
 ) -> Vec<Diagnostic> {
-    if !environment_reliable || !target.supports_mono_state_change_checks() {
+    if !environment_reliable || !target.supports_second_life_state_change_checks() {
         return Vec::new();
     }
 
