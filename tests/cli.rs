@@ -2774,23 +2774,20 @@ fn target_profiles_are_independent_from_preprocessor_dialects() {
     .unwrap();
     let source_arg = source.to_str().unwrap();
 
-    let mono = run_args(&["--target", "second-life-mono", source_arg]);
-    assert_eq!(
-        mono.status.code(),
-        Some(1),
-        "{}",
-        String::from_utf8_lossy(&mono.stdout)
-    );
-    let mono_stdout = String::from_utf8_lossy(&mono.stdout);
-    assert!(mono_stdout.contains("SEM034"), "{mono_stdout}");
-    assert!(mono_stdout.contains("SEM035"), "{mono_stdout}");
+    for target in ["second-life-mono", "second-life-lso"] {
+        let output = run_args(&["--target", target, source_arg]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "target {target}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("SEM034"), "target {target}: {stdout}");
+        assert!(stdout.contains("SEM035"), "target {target}: {stdout}");
+    }
 
-    for target in [
-        "second-life-lso",
-        "second-life-luau",
-        "opensim-xengine",
-        "opensim-yengine",
-    ] {
+    for target in ["second-life-luau", "opensim-xengine", "opensim-yengine"] {
         let output = run_args(&["--target", target, source_arg]);
         assert_eq!(
             output.status.code(),
