@@ -1,8 +1,8 @@
 # Manual P0 checklist — Second Life and OpenSim evidence
 
-**Owner:** project owner / human tester  
-**Status at creation:** not run as a consolidated checklist  
-**Updated:** 2026-12-19
+- **Owner:** project owner / human tester
+- **Status at creation:** not run as a consolidated checklist
+- **Updated:** 2026-12-19
 
 This document contains only work that requires a human-operated Viewer, an actual Second Life region, or a provisioned OpenSim runtime. It is intentionally separate from implementation tasks. Completing it produces evidence; it does not implement NeoLint rules.
 

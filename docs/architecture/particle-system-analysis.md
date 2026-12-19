@@ -1,8 +1,8 @@
 # Particle System Analyzer — design brief
 
-**Status:** planned; not implemented.  
-**Baseline:** NeoLint `main` at `30736a1c595e4e3905a9acfdb82220ee11aa05ed`.  
-**Scope:** `llParticleSystem` and `llLinkParticleSystem`, their structured rule/data lists, and statically provable interactions.
+- **Status:** planned; not implemented.
+- **Baseline:** NeoLint `main` at `30736a1c595e4e3905a9acfdb82220ee11aa05ed`.
+- **Scope:** `llParticleSystem` and `llLinkParticleSystem`, their structured rule/data lists, and statically provable interactions.
 
 **Tracking:** [#169 metadata ingestion](https://github.com/mindwork64/neolint/issues/169), [#170 structural validation](https://github.com/mindwork64/neolint/issues/170), [#171 domains/ranges](https://github.com/mindwork64/neolint/issues/171), [#172 cross-parameter analysis](https://github.com/mindwork64/neolint/issues/172), [#168 manual P0 probes](https://github.com/mindwork64/neolint/issues/168), [#188 viewer/performance research](https://github.com/mindwork64/neolint/issues/188).
 

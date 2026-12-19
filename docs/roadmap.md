@@ -1,8 +1,8 @@
 # NeoLint development roadmap
 
-**Planning baseline:** `main` at `30736a1c595e4e3905a9acfdb82220ee11aa05ed`  
-**Updated:** 2026-12-19  
-**Status:** planning document; items below are not claims of implemented behavior.
+- **Planning baseline:** `main` at `30736a1c595e4e3905a9acfdb82220ee11aa05ed`
+- **Updated:** 2026-12-19
+- **Status:** planning document; items below are not claims of implemented behavior.
 
 This roadmap prioritizes semantic value for experienced LSL authors. It separates manual evidence collection from implementation work. The separation is deliberate: manual compiler/viewer validation must not become a blocker for code that can already be developed and tested statically.
 
