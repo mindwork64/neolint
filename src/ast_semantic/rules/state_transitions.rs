@@ -12,10 +12,10 @@ const MAX_STATE_CONTEXT_WORK: usize = 16_384;
 
 /// Check state-change statements in top-level user-defined functions.
 ///
-/// Mono rejects ordinary state changes in global functions. A historical
-/// compiler bugfeature used a state change as the direct then-branch of an if
-/// statement without an else. That narrow shape is retained as SEM035 warning,
-/// not accepted as a portable or currently supported language feature.
+/// Second Life Mono and LSO reject ordinary state changes in global functions.
+/// Both targets accept the historical direct then-branch form of an if without
+/// an else. That narrow shape is retained as a SEM035 warning, not treated as
+/// a portable language feature. Luau and OpenSim remain unverified.
 pub(crate) fn check(
     ast: &Ast,
     syntax_diagnostics: &[Diagnostic],
@@ -71,13 +71,13 @@ pub(crate) fn check(
                     code: "SEM035",
                     severity: Severity::Warning,
                     kind: DiagnosticKind::Lint,
-                    message: "state change in a global function relies on the unsupported Mono if-without-else workaround; move it into an event handler for portable behavior".to_owned(),
+                    message: "state change in a global function relies on the unsupported Second Life if-without-else compatibility form; move it into an event handler for portable behavior".to_owned(),
                     span: change.state_span,
                 });
             } else {
                 diagnostics.push(semantic_error(
                     "SEM034",
-                    "global functions cannot change script state on Mono; move the state change into an event handler".to_owned(),
+                    "global functions cannot change script state on this Second Life target; move the state change into an event handler".to_owned(),
                     change.state_span,
                 ));
             }
@@ -88,7 +88,7 @@ pub(crate) fn check(
 }
 
 /// Collect statements in source order, classifying only the direct then-branch
-/// of an if-without-else as the historical Mono compatibility form.
+/// of an if-without-else as the historical Second Life compatibility form.
 fn collect_statements<'a>(
     body: &'a Block,
     syntax_diagnostics: &[Diagnostic],
@@ -176,6 +176,18 @@ mod tests {
             .collect()
     }
 
+    fn codes_for_target(source: &str, selector: &str) -> Vec<&'static str> {
+        let (tokens, lexical) = lex(source);
+        assert!(lexical.is_empty(), "{lexical:?}");
+        let (ast, syntax) = parse_ast_with_options(&tokens, AstParseOptions::lsl());
+        let target = TargetProfile::parse(selector).expect("known target selector");
+        crate::ast_semantic::analyze_ast_with_target(&ast, &syntax, true, target)
+            .into_iter()
+            .filter(|diagnostic| matches!(diagnostic.code, "SEM034" | "SEM035"))
+            .map(|diagnostic| diagnostic.code)
+            .collect()
+    }
+
     #[test]
     fn direct_function_state_change_is_an_error() {
         assert_eq!(
@@ -185,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn simple_if_without_else_is_the_historical_mono_warning() {
+    fn simple_if_without_else_is_the_historical_second_life_warning() {
         assert_eq!(
             codes("helper(integer condition) { if (condition) state running; } default { state_entry() { } } state running { state_entry() { } }"),
             vec!["SEM035"]
@@ -222,26 +234,23 @@ mod tests {
     }
 
     #[test]
-    fn mono_specific_state_change_findings_are_suppressed_for_other_targets() {
+    fn state_change_findings_apply_only_to_live_validated_second_life_targets() {
         let source = "helper(integer condition) { if (condition) state running; state default; } default { state_entry() { } } state running { state_entry() { } }";
-        let (tokens, lexical) = lex(source);
-        assert!(lexical.is_empty(), "{lexical:?}");
-        let (ast, syntax) = parse_ast_with_options(&tokens, AstParseOptions::lsl());
+        for selector in ["second-life-mono", "second-life-lso"] {
+            assert_eq!(
+                codes_for_target(source, selector),
+                vec!["SEM035", "SEM034"],
+                "{selector} should receive both confirmed findings"
+            );
+        }
         for selector in [
-            "second-life-lso",
             "second-life-luau",
             "opensim-xengine",
             "opensim-yengine",
         ] {
-            let target = TargetProfile::parse(selector).unwrap();
-            let diagnostics =
-                crate::ast_semantic::analyze_ast_with_target(&ast, &syntax, true, target);
             assert!(
-                diagnostics
-                    .iter()
-                    .all(|diagnostic| diagnostic.code != "SEM034" && diagnostic.code != "SEM035"),
-                "target {} unexpectedly got Mono-specific findings: {diagnostics:?}",
-                target.as_str()
+                codes_for_target(source, selector).is_empty(),
+                "{selector} must remain unverified"
             );
         }
     }
