@@ -87,13 +87,13 @@ fn ast_engine_rejects_direct_global_function_state_changes() {
         .all(|item| item.kind == neolint::DiagnosticKind::Semantic));
     assert!(diagnostics[0]
         .message
-        .contains("global functions cannot change script state on Mono"));
+        .contains("global functions cannot change script state on this Second Life target"));
     assert!(diagnostics[0].span.start > source.find("state running").unwrap());
     assert!(diagnostics[1].span.start > source.find("state default").unwrap());
 }
 
 #[test]
-fn mono_if_without_else_compatibility_form_is_warned_not_accepted_as_portable() {
+fn second_life_if_without_else_compatibility_form_is_warned_not_assumed_portable() {
     let source = "integer change(integer condition) { \
         if (condition) state running; \
         state default; \
@@ -111,7 +111,7 @@ fn mono_if_without_else_compatibility_form_is_warned_not_accepted_as_portable() 
     assert_eq!(diagnostics[0].kind, neolint::DiagnosticKind::Lint);
     assert!(diagnostics[0]
         .message
-        .contains("unsupported Mono if-without-else workaround"));
+        .contains("historical Second Life if-without-else compatibility form"));
     assert_eq!(diagnostics[1].severity, neolint::Severity::Error);
 }
 

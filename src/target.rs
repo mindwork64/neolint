@@ -207,13 +207,15 @@ impl TargetProfile {
         }
     }
 
-    /// Whether verified Mono-specific state-change diagnostics apply.
+    /// Whether verified Second Life state-change diagnostics apply.
     ///
-    /// Other runtimes remain unchecked until their behavior is confirmed.
-    pub const fn supports_mono_state_change_checks(self) -> bool {
+    /// Mono and LSO have been validated in-world. Luau and OpenSim remain
+    /// unchecked until their behavior is independently confirmed.
+    pub const fn supports_second_life_state_change_checks(self) -> bool {
         matches!(
             (self.platform, self.runtime),
             (TargetPlatform::SecondLife, ScriptRuntime::Mono)
+                | (TargetPlatform::SecondLife, ScriptRuntime::Lso)
         )
     }
 }
@@ -271,7 +273,7 @@ mod tests {
         assert_eq!(target.platform(), TargetPlatform::SecondLife);
         assert_eq!(target.runtime(), ScriptRuntime::Mono);
         assert_eq!(target.as_str(), "second-life-mono");
-        assert!(target.supports_mono_state_change_checks());
+        assert!(target.supports_second_life_state_change_checks());
     }
 
     #[test]
@@ -360,16 +362,22 @@ mod tests {
     }
 
     #[test]
-    fn only_second_life_mono_uses_mono_specific_checks() {
-        for selector in [
-            "second-life-lso",
-            "second-life-luau",
-            "opensim-xengine",
-            "opensim-yengine",
-        ] {
-            assert!(!TargetProfile::parse(selector)
-                .unwrap()
-                .supports_mono_state_change_checks());
+    fn only_live_validated_second_life_targets_use_state_change_checks() {
+        for selector in ["second-life-mono", "second-life-lso"] {
+            assert!(
+                TargetProfile::parse(selector)
+                    .unwrap()
+                    .supports_second_life_state_change_checks(),
+                "{selector} should have verified state-change behavior"
+            );
+        }
+        for selector in ["second-life-luau", "opensim-xengine", "opensim-yengine"] {
+            assert!(
+                !TargetProfile::parse(selector)
+                    .unwrap()
+                    .supports_second_life_state_change_checks(),
+                "{selector} must remain unverified"
+            );
         }
     }
 }
