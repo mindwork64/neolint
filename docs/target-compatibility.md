@@ -47,6 +47,31 @@ matching live environment may no longer be available. The
 [OpenSimulator scripting documentation](https://opensimulator.dev/wiki/Scripting_Documentation)
 describes the XEngine/YEngine transition.
 
+## State-change evidence for issue #158
+
+Owner-reported in-world probes on 2026-12-19 confirmed both relevant
+constructs on **Second Life Mono and LSO**:
+
+| Construct inside a global user-defined function | Mono | LSO |
+| --- | --- | --- |
+| Direct `state target;` | Compile rejected: `Global functions can't change state` | Compile rejected: `Global functions can't change state` |
+| Direct `if (condition) state target;` without `else` | Accepted; transition observed | Accepted; transition observed |
+
+The conditional probe emitted `NEOLINT-IF-STATE-FAILED` and then
+`NEOLINT-IF-STATE-OK`. The first line is an intentional marker immediately
+after the function call; the second line confirms that the target state's
+`state_entry` handler ran. It is not a failed transition.
+
+Reported environment: Firestorm Viewer 7.2.5, Windows 10, Second Life Agni,
+Second Life Server `2026-11-24.45447161591`. The owner reported both compiler
+targets, Mono and LSO. The evidence is specific to these two Second Life
+targets; it is not extrapolated to Luau or OpenSim.
+
+LSL-on-Luau state-change validation is excluded from issue #158 because the
+target is not broadly available for public testing. It is tracked separately
+as [issue #191](https://github.com/mindwork64/neolint/issues/191). OpenSim
+state-change behavior remains unverified and is not enabled by these results.
+
 The previously recorded Firestorm 6.6.17.70368 Lazy List compile/runtime
 smoke test is deliberately not counted as target-profile validation. It
 covered a specific Firestorm parser/preprocessor feature, not the target API,
@@ -188,7 +213,8 @@ OSSL probes on Second Life or Second Life-only probes on OpenSim.
 | --- | --- | --- | --- |
 | `standard-lsl-surface` | All 8 rows | Compile, enable Running/reset. Confirm the `NEOLINT-OK` owner message. Type a short message in local chat on channel 0; confirm the object replies `NEOLINT-LISTEN`. | Compile result plus both chat observations. |
 | `second-life-print` | Mono, LSO, LSL-on-Luau | Compile, then run only if compilation succeeds. | Mono is expected to reject `print()` at compile time. LSO/Luau may fail at runtime: capture the warning/error and whether `NEOLINT-PRINT-RETURNED` appeared. |
-| `second-life-function-state-change` | Mono, LSO, LSL-on-Luau | Compile and run. | Capture compile result. If it runs, a successful transition prints `NEOLINT-STATE-TRANSITION-OK`; a return to the next line prints the explicit failure marker. NeoLint's `SEM034` is currently Mono-only, so LSO/Luau outcomes are especially important. |
+| `second-life-function-state-change` | Mono, LSO | Compile and run. | Direct state change in a global function is rejected on both verified targets. Capture the full compiler message. |
+| `second-life-function-state-change-if-without-else` | Mono, LSO | Compile and run; the direct then-branch state change must be inside a global user-defined function. | Both verified targets accept and execute the transition. The probe prints `NEOLINT-IF-STATE-FAILED` after the function returns, then `NEOLINT-IF-STATE-OK` from the target state's handler. |
 | `opensim-ossl-overloads` | XEngine API20 and YEngine API20/API22/API23/API24 | Compile, enable Running/reset. | Capture the `NEOLINT-OSSL` line and any OSSL permission/runtime warning. Expected comparisons are true; the output also shows the inferred rotation/vector overload results. |
 | `opensim-path-update-event` | All 5 OpenSim rows | Compile. Enable Running only if a pathfinding-enabled test scene is available. | Record compiler acceptance. Runtime is `not_applicable` unless pathfinding/navmesh and an event-producing test are configured; do not treat lack of an event trigger as a compiler failure. |
 | `opensim-linkset-data-event` | All 5 OpenSim rows | Compile and run on the disposable object. | XEngine/API20/API22 are expected not to expose the event/function pair; YEngine API23/API24 are the expected supported rows. On supported rows capture `NEOLINT-LINKSET-WRITE` and `NEOLINT-LINKSET-EVENT`. |
@@ -272,7 +298,7 @@ python3 scripts/run_target_compatibility.py \
 The runner records the NeoLint version and commit, analysis engine, target row
 ID, target selector/API version, upstream catalogue revision, exact command,
 fixture SHA-256, exit code and JSON diagnostics. It supports repeatable
-`--profile` and `--case` filters. The current matrix contains 39 relevant
+`--profile` and `--case` filters. The current matrix contains 40 relevant
 target-row × fixture combinations (not the full Cartesian product).
 
 The output is written beneath `target/`, which is ignored by Git. It is a
