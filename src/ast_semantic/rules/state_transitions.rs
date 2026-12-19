@@ -243,11 +243,7 @@ mod tests {
                 "{selector} should receive both confirmed findings"
             );
         }
-        for selector in [
-            "second-life-luau",
-            "opensim-xengine",
-            "opensim-yengine",
-        ] {
+        for selector in ["second-life-luau", "opensim-xengine", "opensim-yengine"] {
             assert!(
                 codes_for_target(source, selector).is_empty(),
                 "{selector} must remain unverified"
