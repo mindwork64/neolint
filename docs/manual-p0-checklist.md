@@ -6,6 +6,8 @@
 
 This document contains only work that requires a human-operated Viewer, an actual Second Life region, or a provisioned OpenSim runtime. It is intentionally separate from implementation tasks. Completing it produces evidence; it does not implement NeoLint rules.
 
+**Tracking issues:** [#157 — compiler/runtime matrix](https://github.com/mindwork64/neolint/issues/157), [#158 — state-change target behavior](https://github.com/mindwork64/neolint/issues/158), [#168 — Particle System probes](https://github.com/mindwork64/neolint/issues/168).
+
 P0 manual validation runs **in parallel** with automated development. It is not a gate for metadata importer work, static analyzer implementation, unit tests or documentation. It is a gate for claiming target-specific behavior and enabling target-specific diagnostics.
 
 ## 1. Session preparation
