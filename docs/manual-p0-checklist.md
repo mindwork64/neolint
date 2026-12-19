@@ -6,7 +6,7 @@
 
 This document contains only work that requires a human-operated Viewer, an actual Second Life region, or a provisioned OpenSim runtime. It is intentionally separate from implementation tasks. Completing it produces evidence; it does not implement NeoLint rules.
 
-**Tracking issues:** [#157 — compiler/runtime matrix](https://github.com/mindwork64/neolint/issues/157), [#158 — state-change target behavior](https://github.com/mindwork64/neolint/issues/158), [#168 — Particle System probes](https://github.com/mindwork64/neolint/issues/168).
+**Tracking issues:** [#157 — compiler/runtime matrix](https://github.com/mindwork64/neolint/issues/157), [#158 — state-change target behavior](https://github.com/mindwork64/neolint/issues/158), [#168 — Particle System probes](https://github.com/mindwork64/neolint/issues/168), [#191 — blocked LSL-on-Luau state-change validation](https://github.com/mindwork64/neolint/issues/191).
 
 P0 manual validation runs **in parallel** with automated development. It is not a gate for metadata importer work, static analyzer implementation, unit tests or documentation. It is a gate for claiming target-specific behavior and enabling target-specific diagnostics.
 
@@ -54,13 +54,15 @@ For OpenSim, XEngine is a historical target and may not be provisionable. Do not
 
 ## 3. P0-B — Target-specific state-change behavior (issue #158)
 
-- [ ] Compile and run the global user-function state-change probe on Second Life Mono.
-- [ ] Repeat on LSO and LSL-on-Luau if available.
-- [ ] Repeat on supported OpenSim engines if a matching runtime exists.
-- [ ] Separately test the historical direct `if (condition) state target;` no-else form.
-- [ ] Capture compile output and runtime output independently.
-- [ ] Record exact target/compiler/runtime versions.
+- [ ] Compile and run the direct global-function state-change probe on Second Life Mono.
+- [ ] Repeat the direct global-function probe on Second Life LSO.
+- [ ] Test the historical direct `if (condition) state target;` no-else form **inside a global user-defined function** on Mono and LSO.
+- [ ] Repeat both constructs on supported OpenSim engines only if a matching isolated runtime exists.
+- [ ] Capture compile output and runtime output independently; a compiler rejection is not a runtime result.
+- [ ] Record exact target/compiler/runtime versions and the selected compiler label for every result.
 - [ ] Leave `SEM034`/`SEM035` target gates unchanged until the evidence is recorded and reviewed.
+
+**LSL-on-Luau is not part of #158's acceptance criteria** because it is not broadly available for public testing. Do not treat it as PASS/FAIL or block this checklist on Luau access. Its state-change probes are tracked separately as [#191 — blocked LSL-on-Luau state-change validation](https://github.com/mindwork64/neolint/issues/191).
 
 Issue: [#158 — Verify and refine target-specific state-change diagnostics](https://github.com/mindwork64/neolint/issues/158).
 
