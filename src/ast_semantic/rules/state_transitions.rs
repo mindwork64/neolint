@@ -71,7 +71,7 @@ pub(crate) fn check(
                     code: "SEM035",
                     severity: Severity::Warning,
                     kind: DiagnosticKind::Lint,
-                    message: "state change in a global function relies on the unsupported Second Life if-without-else compatibility form; move it into an event handler for portable behavior".to_owned(),
+                    message: "state change in a global function uses a historical Second Life if-without-else compatibility form; move it into an event handler for portable behavior".to_owned(),
                     span: change.state_span,
                 });
             } else {
