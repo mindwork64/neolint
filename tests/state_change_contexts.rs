@@ -87,7 +87,7 @@ fn ast_engine_rejects_direct_global_function_state_changes() {
         .all(|item| item.kind == neolint::DiagnosticKind::Semantic));
     assert!(diagnostics[0]
         .message
-        .contains("global functions cannot change script state on Mono"));
+        .contains("global functions cannot change script state on this Second Life target"));
     assert!(diagnostics[0].span.start > source.find("state running").unwrap());
     assert!(diagnostics[1].span.start > source.find("state default").unwrap());
 }
