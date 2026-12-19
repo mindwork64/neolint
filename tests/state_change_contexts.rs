@@ -111,7 +111,7 @@ fn second_life_if_without_else_compatibility_form_is_warned_not_assumed_portable
     assert_eq!(diagnostics[0].kind, neolint::DiagnosticKind::Lint);
     assert!(diagnostics[0]
         .message
-        .contains("unsupported Second Life if-without-else compatibility form"));
+        .contains("historical Second Life if-without-else compatibility form"));
     assert_eq!(diagnostics[1].severity, neolint::Severity::Error);
 }
 
