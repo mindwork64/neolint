@@ -192,6 +192,29 @@ and diagnostic order follows the manifest. See [project-model.md](project-model.
   capabilities are nested under `result.capabilities`, and `serverInfo`
   reports the server name and compiled package version.
 
+## Planned development — not implemented
+
+The current planning baseline is `main` at
+`30736a1c595e4e3905a9acfdb82220ee11aa05ed`. The roadmap separates
+human-operated P0 evidence collection from offline automated development.
+P0 does not block implementation work that can be validated with deterministic
+static tests.
+
+- [Development roadmap](roadmap.md) is the priority source of truth for
+  candidate LSL caveat rules, analyzer milestones and their dependencies.
+- [Manual P0 checklist](manual-p0-checklist.md) contains only real compiler,
+  simulator and viewer work. Existing manual compatibility and state-change
+  tasks remain tracked in issues [#157](https://github.com/mindwork64/neolint/issues/157)
+  and [#158](https://github.com/mindwork64/neolint/issues/158).
+- [Particle System Analyzer design](architecture/particle-system-analysis.md)
+  is a planned API-specific analyzer, not implemented functionality.
+  Canonical metadata already contains the particle ruleset, but the current
+  import path does not yet preserve its structured fields.
+
+All roadmap entries are proposals/backlog items until implemented, tested,
+merged and documented. No new diagnostic code is reserved by this planning
+update.
+
 ## Release policy and known limitations
 
 - `main` is the stable release branch; changes enter it through dedicated

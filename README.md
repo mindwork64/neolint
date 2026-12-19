@@ -131,6 +131,9 @@ Use this as the map to the project docs. The README stays deliberately concise; 
 | Understand a diagnostic or decide how to fix it | **[Diagnostic reference](docs/diagnostics.md)** |
 | Check which LSL constructs are supported | **[Language support](docs/language-support.md)** |
 | Review target compiler/runtime compatibility evidence | **[Target compatibility matrix](docs/target-compatibility.md)** |
+| Review the development priorities and planned semantic checks | **[Development roadmap](docs/roadmap.md)** |
+| Run the manual Second Life/OpenSim validation work | **[Manual P0 checklist](docs/manual-p0-checklist.md)** |
+| Review the planned particle-parameter analyzer | **[Particle System Analyzer design](docs/architecture/particle-system-analysis.md)** |
 | Use Firestorm preprocessing and syntax extensions | **[Firestorm preprocessor](docs/firestorm-preprocessor.md)** |
 | Diagnose installation or invocation problems | **[Troubleshooting](docs/troubleshooting.md)** |
 | Review the current implementation and verified status | **[Project state](docs/PROJECT_STATE.md)** |

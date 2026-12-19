@@ -21,6 +21,39 @@ and LSL compiled for Luau currently share this language-level API catalogue.
 Runtime-specific semantic restrictions are applied separately; this is not a
 claim that the three compilers behave identically in every edge case.
 
+## Structured parameterized API metadata — planned ingestion
+
+The pinned canonical `lsl_definitions.yaml` contains more than flat function
+signatures and constants. It also describes parameterized API arguments using
+`param-semantics`, `ruleset`, `value-type`, numeric/vector `range`,
+`enum`, defaults, flag domains and parameter-group metadata.
+
+The Particle System definitions are a concrete example:
+
+- `ParticleParam`, `ParticleFlag`, `ParticleBlendFunc` and
+  `ParticleSourcePattern` metadata groups;
+- the `particle-params` ruleset;
+- ruleset bindings on `llParticleSystem` and `llLinkParticleSystem`.
+
+The Particle System metadata section in the currently pinned upstream commit
+`eb8354a3984ea31123ea3f69259ed99b9edb3f05` was compared with upstream
+`main` at `680dd394246e35e014c55ead55dc192022c837d9` on 2026-12-19;
+that section was identical. This comparison does not imply the complete YAML
+file or all canonical definitions are unchanged.
+
+**Current limitation:** `data/lsl-builtins.txt` is a normalized flat
+signature/constant representation. The current generator does not vendor or
+preserve the structured ruleset metadata described above. Consequently,
+NeoLint currently knows the particle function signatures and PSYS constants,
+but does not validate particle rule/value pairs, selector-specific value
+types, ranges, enums, flags or cross-parameter interactions.
+
+Preserving this metadata and implementing a generic ruleset validator are
+planned work, tracked in the [development roadmap](../docs/roadmap.md) and
+the [Particle System Analyzer design](../docs/architecture/particle-system-analysis.md).
+No network lookup is performed during ordinary linting; the intended generated
+metadata remains pinned and checked into the repository.
+
 ## OpenSimulator versioned API catalogues
 
 OpenSim profiles are pinned to upstream source commits, not floating branch
