@@ -882,28 +882,12 @@ fn explicit_target_profiles_control_runtime_specific_ast_rules() {
     let options = EngineAnalysisOptions::default();
     let suppression = DisplaySuppression::default();
 
-    let mono = unit
-        .analyze_with_target_options_suppressed(
-            AnalysisEngine::Ast,
-            &options,
-            TargetProfile::parse("second-life-mono").unwrap(),
-            &OsslAllowlist::default(),
-            &suppression,
-        )
-        .unwrap();
-    let mono_codes: Vec<_> = mono
-        .diagnostics()
-        .iter()
-        .map(|item| item.diagnostic().code)
-        .filter(|code| matches!(*code, "SEM034" | "SEM035"))
-        .collect();
-    assert_eq!(mono_codes, vec!["SEM035", "SEM034"]);
-
-    for target_name in [
-        "second-life-lso",
-        "second-life-luau",
-        "opensim-xengine",
-        "opensim-yengine",
+    for (target_name, expected_codes) in [
+        ("second-life-mono", vec!["SEM035", "SEM034"]),
+        ("second-life-lso", vec!["SEM035", "SEM034"]),
+        ("second-life-luau", vec![]),
+        ("opensim-xengine", vec![]),
+        ("opensim-yengine", vec![]),
     ] {
         let target = TargetProfile::parse(target_name).unwrap();
         let analysis = unit
@@ -915,12 +899,15 @@ fn explicit_target_profiles_control_runtime_specific_ast_rules() {
                 &suppression,
             )
             .unwrap();
-        assert!(
-            analysis
-                .diagnostics()
-                .iter()
-                .all(|item| { !matches!(item.diagnostic().code, "SEM034" | "SEM035") }),
-            "unexpected Mono-specific diagnostic for {target_name}"
+        let codes: Vec<_> = analysis
+            .diagnostics()
+            .iter()
+            .map(|item| item.diagnostic().code)
+            .filter(|code| matches!(*code, "SEM034" | "SEM035"))
+            .collect();
+        assert_eq!(
+            codes, expected_codes,
+            "unexpected state-change diagnostics for {target_name}"
         );
     }
 }
