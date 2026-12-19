@@ -205,3 +205,47 @@ AST/Legacy comparison is not an oracle for expected language behavior: both engi
 8. Start P2 only after corpus feedback and false-positive review.
 
 P0 evidence collection runs alongside this sequence. A target-specific rule is enabled only for target profiles with adequate evidence.
+
+
+## GitHub tracking map
+
+Priority and work-type facets are reflected in issue titles so the queue can be scanned without opening every issue. The repository currently has only the standard `enhancement`, `documentation` and `priority: low` labels; the workflow facets below are therefore also written in each issue body. The intended dedicated labels are `priority: P0`–`priority: P3`, `offline`, `inworld`, `docs`, `compiler`, `viewer`, `metadata`, `analysis`, `performance`, `advisory` and `lifecycle`.
+
+### P0 — manual evidence
+
+- [#157 — target compiler/runtime matrix](https://github.com/mindwork64/neolint/issues/157)
+- [#158 — target-specific state-change behavior](https://github.com/mindwork64/neolint/issues/158)
+- [#168 — Particle System compiler/runtime/viewer probes](https://github.com/mindwork64/neolint/issues/168)
+
+### P1 — offline implementation
+
+- [#178 — source-pinned LSL caveat evidence catalogue](https://github.com/mindwork64/neolint/issues/178)
+- [#169 — preserve structured LSL parameter/ruleset metadata](https://github.com/mindwork64/neolint/issues/169)
+- [#170 — generic parameterized-list ruleset validator](https://github.com/mindwork64/neolint/issues/170)
+- [#171 — Particle System enum, flag and numeric domains](https://github.com/mindwork64/neolint/issues/171)
+- [#172 — Particle System cross-parameter interactions](https://github.com/mindwork64/neolint/issues/172)
+- [#173 — negative constant indices](https://github.com/mindwork64/neolint/issues/173)
+- [#174 — decimal integer literal range](https://github.com/mindwork64/neolint/issues/174)
+- [#175 — search-result functions used as booleans](https://github.com/mindwork64/neolint/issues/175)
+- [#176 — `llSensor`/`llSensorRepeat` argument bounds](https://github.com/mindwork64/neolint/issues/176)
+- [#177 — `SEM025` event-parameter policy](https://github.com/mindwork64/neolint/issues/177)
+
+### P2 — deeper semantic analysis
+
+- [#179 — `llMessageLinked` self-feedback](https://github.com/mindwork64/neolint/issues/179)
+- [#180 — runtime permission grants/revocations](https://github.com/mindwork64/neolint/issues/180)
+- [#181 — HTTP request/response correlation](https://github.com/mindwork64/neolint/issues/181)
+- [#182 — HTTP URL and option constraints](https://github.com/mindwork64/neolint/issues/182)
+- [#183 — dataserver query correlation](https://github.com/mindwork64/neolint/issues/183)
+- [#184 — `llSensorRepeat` lifecycle](https://github.com/mindwork64/neolint/issues/184)
+- [#185 — `llListen` handles and 65-listen ceiling](https://github.com/mindwork64/neolint/issues/185)
+
+### P3 — optional advisory/research
+
+- [#186 — unfiltered channel-0 listener advisory](https://github.com/mindwork64/neolint/issues/186)
+- [#187 — out-of-range `llList2*` advisory evaluation](https://github.com/mindwork64/neolint/issues/187)
+- [#188 — viewer-dependent Particle System rendering/performance](https://github.com/mindwork64/neolint/issues/188)
+- [#189 — event-queue overflow caveats](https://github.com/mindwork64/neolint/issues/189)
+
+Issues #157 and #158 predate this roadmap and remain the tracking records for
+their respective manual P0 tasks; they are not duplicated.
