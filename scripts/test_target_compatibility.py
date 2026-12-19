@@ -97,7 +97,7 @@ class TargetCompatibilityMatrixTests(unittest.TestCase):
     def test_matrix_does_not_run_second_life_or_ossl_probes_on_wrong_platforms(self):
         self.assertEqual(
             sum(len(case["target_ids"]) for case in self.matrix["cases"]),
-            39,
+            41,
         )
         self.assertEqual(
             set(self.cases["standard-lsl-surface"]["target_ids"]),
@@ -107,9 +107,14 @@ class TargetCompatibilityMatrixTests(unittest.TestCase):
             set(self.cases["second-life-print"]["target_ids"]),
             SL_TARGETS,
         )
+        verified_state_change_targets = {"sl-mono", "sl-lso"}
         self.assertEqual(
             set(self.cases["second-life-function-state-change"]["target_ids"]),
-            SL_TARGETS,
+            verified_state_change_targets,
+        )
+        self.assertEqual(
+            set(self.cases["second-life-function-state-change-if-without-else"]["target_ids"]),
+            verified_state_change_targets,
         )
         self.assertEqual(
             set(self.cases["opensim-ossl-overloads"]["target_ids"]),
@@ -127,17 +132,24 @@ class TargetCompatibilityMatrixTests(unittest.TestCase):
                 case_id,
             )
 
-    def test_two_second_life_semantic_probes_are_separate(self):
+    def test_second_life_semantic_probes_are_separate(self):
         print_probe = (ROOT / self.cases["second-life-print"]["path"]).read_text(
             encoding="utf-8"
         )
-        state_probe = (
+        direct_state_probe = (
             ROOT / self.cases["second-life-function-state-change"]["path"]
+        ).read_text(encoding="utf-8")
+        conditional_state_probe = (
+            ROOT / self.cases["second-life-function-state-change-if-without-else"]["path"]
         ).read_text(encoding="utf-8")
         self.assertIn("print(", print_probe)
         self.assertNotIn("state next", print_probe)
-        self.assertIn("state next", state_probe)
-        self.assertNotIn("print(", state_probe)
+        self.assertIn("state next", direct_state_probe)
+        self.assertNotIn("print(", direct_state_probe)
+        self.assertIn("advance_state(TRUE);", conditional_state_probe)
+        self.assertIn("if (condition) state next;", conditional_state_probe)
+        self.assertNotIn("else", conditional_state_probe)
+        self.assertNotIn("print(", conditional_state_probe)
 
     def test_live_run_template_requires_exact_runtime_and_corpus_metadata(self):
         template = json.loads(
