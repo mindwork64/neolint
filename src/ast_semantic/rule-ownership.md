@@ -296,17 +296,23 @@ no Legacy counterpart to migrate. Legacy remains frozen and emits none of them.
   reporting a partial reachability result.
 
 
-## Mono global-function state-change context (SEM034/SEM035)
+## Second Life global-function state-change context (SEM034/SEM035)
 
 - `ast_semantic::rules::state_transitions` scans complete top-level
-  user-defined function bodies, not event-handler bodies. This is lexical
-  context validation, not call-graph reachability: an unused helper is still a
-  global function and is checked even if no event can reach it.
-- `SEM034` is an error for a state change in a global function. The one
-  historical Mono compatibility shape recognized separately is an unbraced
-  state-change statement used as the direct then-branch of an `if` with no
-  `else`; it receives `SEM035` warning because it is unsupported and not
-  portable behavior. An `if/else`, a block body, and loop bodies do not qualify.
+  user-defined function bodies on the verified Second Life Mono and LSO
+  targets, not event-handler bodies. This is lexical context validation, not
+  call-graph reachability: an unused helper is still a global function and is
+  checked even if no event can reach it.
+- `SEM034` is an error for a state change in a global function. The narrow
+  historical compatibility form recognized separately is an unbraced state
+  change used as the direct then-branch of an `if` with no `else`; it receives
+  a `SEM035` warning. In-world probes on both Mono and LSO confirmed that
+  this form is accepted and performs the state transition, but it is retained
+  as a warning because it is not a portable language contract. An `if/else`,
+  a block body, and loop bodies do not qualify.
+- Luau is excluded from this gate while public in-world validation is
+  unavailable (tracked by #191). OpenSim remains unverified and receives no
+  `SEM034`/`SEM035` findings until its behavior is independently confirmed.
 - Event-handler state changes remain valid and continue to use SEM022 for
   undefined targets. SEM022's Legacy/AST parity contract is unchanged; it still
   does not inspect ordinary function bodies.
