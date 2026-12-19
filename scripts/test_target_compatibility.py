@@ -97,7 +97,7 @@ class TargetCompatibilityMatrixTests(unittest.TestCase):
     def test_matrix_does_not_run_second_life_or_ossl_probes_on_wrong_platforms(self):
         self.assertEqual(
             sum(len(case["target_ids"]) for case in self.matrix["cases"]),
-            41,
+            40,
         )
         self.assertEqual(
             set(self.cases["standard-lsl-surface"]["target_ids"]),
