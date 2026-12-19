@@ -371,11 +371,7 @@ mod tests {
                 "{selector} should have verified state-change behavior"
             );
         }
-        for selector in [
-            "second-life-luau",
-            "opensim-xengine",
-            "opensim-yengine",
-        ] {
+        for selector in ["second-life-luau", "opensim-xengine", "opensim-yengine"] {
             assert!(
                 !TargetProfile::parse(selector)
                     .unwrap()
